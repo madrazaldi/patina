@@ -86,9 +86,14 @@ extension Ops {
         }
 
         /// A butler task with the setting that turns its scheduled runs on and off.
+        @dynamicMemberLookup
         public nonisolated struct ScheduledTask: Sendable, Equatable, Decodable {
             public var task: ButlerTask
             public var pref: Pref?
+
+            public subscript<T>(dynamicMember key: KeyPath<ButlerTask, T>) -> T {
+                task[keyPath: key]
+            }
 
             private enum Keys: String, CodingKey { case pref }
 
