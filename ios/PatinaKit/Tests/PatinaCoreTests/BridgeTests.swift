@@ -1,5 +1,5 @@
 // PatinaCore on the Rust core: the command wrappers reach the core through the bridge, and
-// the app's types read the core's JSON.
+// the app's types read the core's JSON. A process runs one core, so these tests share it.
 
 import Foundation
 import PlexKit

@@ -24,7 +24,7 @@ The iOS app runs the same Rust core as the desktop app and the TUI (`crates/core
 cd ios/PatinaKit
 swift build --target PlexKit                 # the backend builds on macOS
 ../build-core.sh                             # the Rust core, once and after Rust changes
-swift test                                   # PlexKitTests, SeerrKitTests, PatinaFFITests, PatinaCoreTests (no simulator needed)
+swift test                                   # PlexKitTests, SeerrKitTests, PatinaCoreTests (no simulator needed)
 swift test --filter PlexKitTests             # one target
 
 # The player and the screens are iOS-only; build the app for the simulator:

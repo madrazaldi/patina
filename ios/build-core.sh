@@ -31,12 +31,15 @@ for t in $targets; do
 done
 
 rm -rf "$work" "$out/PatinaCoreFFI.xcframework"
-mkdir -p "$work/headers" "$out" "$kit/Sources/PatinaFFI"
+# The headers go in a folder named after the module: the app also links xcframeworks with a
+# top-level include/module.modulemap, and Xcode copies every one to the same place.
+hdr="$work/headers/patina_ffiFFI"
+mkdir -p "$hdr" "$out" "$kit/Sources/PatinaFFI"
 cargo run -p patina-ffi --features bindgen --bin uniffi-bindgen --locked -- \
   generate "target/aarch64-apple-darwin/$dir/libpatina_ffi.dylib" \
   --language swift --no-format --out-dir "$work/gen"
-cp "$work/gen/patina_ffiFFI.h" "$work/headers/"
-cp "$work/gen/patina_ffiFFI.modulemap" "$work/headers/module.modulemap"
+cp "$work/gen/patina_ffiFFI.h" "$hdr/"
+cp "$work/gen/patina_ffiFFI.modulemap" "$hdr/module.modulemap"
 cp "$work/gen/patina_ffi.swift" "$kit/Sources/PatinaFFI/patina_ffi.swift"
 
 args=""

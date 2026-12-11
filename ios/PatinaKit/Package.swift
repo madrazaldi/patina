@@ -43,7 +43,6 @@ let package = Package(
         .target(name: "SeerrKit"),
         .target(name: "PatinaCore", dependencies: ["PlexKit", "SeerrKit", "PatinaFFI"], swiftSettings: mainActor),
         .testTarget(name: "PlexKitTests", dependencies: ["PlexKit"]),
-        .testTarget(name: "PatinaFFITests", dependencies: ["PatinaFFI"]),
         .testTarget(name: "SeerrKitTests", dependencies: ["SeerrKit"]),
         .testTarget(name: "PatinaCoreTests", dependencies: ["PatinaCore"], swiftSettings: mainActor),
     ]
