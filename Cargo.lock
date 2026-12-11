@@ -5441,7 +5441,7 @@ dependencies = [
 
 [[package]]
 name = "patina-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "patina-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5486,7 +5486,7 @@ dependencies = [
 
 [[package]]
 name = "patina-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "patina-core",
@@ -5502,7 +5502,7 @@ dependencies = [
 
 [[package]]
 name = "patina-mpv"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5513,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "patina-plex"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "reqwest",
@@ -5529,7 +5529,7 @@ dependencies = [
 
 [[package]]
 name = "patina-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
