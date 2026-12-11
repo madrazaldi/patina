@@ -1,4 +1,4 @@
-// Port of desktop/core/ops/setup.ts.
+// About the install, as crates/core/src/ops/setup.rs has it.
 // About the install: versions, paths and choices. The mpv check and its paths are not
 // ported (there is no mpv on iOS); the app's own folders take their place.
 
@@ -40,7 +40,7 @@ extension Ops {
                 debugBuild ? ProcessInfo.processInfo.environment[k] : nil
             }
             return Info(
-                version: Config.VERSION, configPath: Config.configFile(paths).path, dataPath: paths.data.path,
+                version: Config.VERSION, configPath: paths.config.appendingPathComponent("config.json").path, dataPath: paths.data.path,
                 downloadsPath: paths.downloads.path,
                 qualities: Config.QUALITIES.map { Choice(id: $0.id, label: $0.label, color: nil) },
                 accents: Config.ACCENTS.map { Choice(id: $0.id, label: $0.label, color: $0.color) },

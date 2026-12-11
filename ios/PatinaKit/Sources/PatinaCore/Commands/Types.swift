@@ -1,4 +1,3 @@
-// Port of desktop/commands/types.ts.
 // What only the app can do: open things in the OS. On macOS, Foundation has a `Host` class,
 // so code there (the tests) writes `PatinaCore.Host`.
 

@@ -48,7 +48,7 @@ To release, run `tools/release.sh 0.2.0` on a clean `main` (it bumps `version` i
 | `crates/core` (`patina-core`) | The shared Rust backend of the TUI and the desktop app, with no UI code: config, sign-in/sessions, playback and play queues, downloads, live server events, Live TV, `seerr` (Seerr client; the desktop app only) and `ops::*`. |
 | `crates/tui` (`patina-tui`) | The terminal client and CLI. |
 | `crates/desktop` (`patina-desktop`) | The desktop app (binary `patina`) on GPUI and gpui-kit 0.9, calling `patina-core` directly. |
-| `ios/` | The iOS and iPadOS app (Swift). See `ios/AGENTS.md`. |
+| `ios/` | The iOS and iPadOS app: SwiftUI over the same Rust core, through `crates/ffi`. See `ios/AGENTS.md`. |
 
 - **Core state.** A front end builds `AppState` with its `EventSink`. `AppState` holds the session, settings and player state. Its setters store a value and then emit a `CoreEvent` (`stage`, `session`, `now-playing`, `queue`, `activities`, `revision` (optionally preceded by `changes`, the sections and items it covers), `toast`, `downloads`, `sessions-changed`, ...) to the sink.
 - **TUI sink.** `TuiSink` (`crates/tui/src/tui/mod.rs`) sends each event into the UI loop as `Msg::Core(event)`. The CLI has its own sink in `cli.rs`.

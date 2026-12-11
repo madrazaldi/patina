@@ -1,4 +1,5 @@
-// Port of the "Downloads" section of desktop/commands/index.ts.
+// The "Downloads" commands. The core keeps the list and moves the files; transfers run while
+// the app is open.
 
 import Foundation
 import PlexKit
@@ -10,24 +11,24 @@ extension Commands {
 
     /// Queue an item, or every playable item of a show, season, album or playlist. Returns how many were added.
     public static func download(_ app: AppState, ratingKey: String) async throws -> Int {
-        try await Downloads.enqueue(app, ratingKey: ratingKey)
+        try await app.call("download", ["ratingKey": ratingKey])
     }
 
     public static func removeDownload(_ app: AppState, id: String) {
-        Downloads.remove(app, id)
+        now(app, "remove_download", ["id": id])
     }
 
     public static func pauseDownload(_ app: AppState, id: String) {
-        Downloads.pause(app, id)
+        now(app, "pause_download", ["id": id])
     }
 
     public static func retryDownload(_ app: AppState, id: String) {
-        Downloads.retry(app, id)
+        now(app, "retry_download", ["id": id])
     }
 
     /// Play downloads offline, in the order given.
     public static func playDownloads(_ app: AppState, ids: [String]) throws {
-        try Ops.Playback.playDownloads(app, ids)
+        try app.runNow("play_downloads", ["ids": ids])
     }
 
     /// Show the downloads folder (`Documents/Downloads`, in the Files app).

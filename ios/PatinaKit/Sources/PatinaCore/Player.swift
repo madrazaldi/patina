@@ -1,50 +1,24 @@
-// Port of desktop/core/player.ts.
-// Playback through the app's `PlaybackEngine`.
+// The player: what the app asks of it (`PlayRequest`, `Control`, `QueueCommand`) and the shim
+// that lets the Rust core's player drive the app's `PlaybackEngine`.
 //
-// A play request becomes a Plex play queue. On the desktop every queue item was appended to
-// mpv's playlist and mpv owned next/previous, repeat and the end of an item. Here the queue is
-// ours: one item at a time is loaded into the engine, and next/previous, continuing at the end
-// of an item, repeat, "stop after this" and the sleep timer are decided below. We report
-// timeline progress, mark items watched, mirror audio/subtitle choices between the engine and
-// Plex, and offer intro/credits skipping from Plex markers (the screen draws the skip button
-// from `NowPlaying.marker` instead of mpv's OSD).
-//
-// The queue can be edited while it plays (play next, remove, reorder, shuffle). Edits are
-// mirrored to the Plex play queue where it has the items.
-//
-// The engine's events, commands, answers to background requests and two timers all feed one
-// inbox that the playback loop drains one message at a time, so a handler runs to completion
-// before the next message is looked at. The player's state is kept per `AppState`
-// (module-level in TypeScript).
+// The core's player (crates/core/src/player) was written for mpv: it keeps the play queue as
+// mpv's playlist, sends mpv's JSON IPC commands and follows mpv's events and properties. On iOS
+// it opens a connection to the app instead of an mpv process (`CoreHost.engineOpen`), and the
+// `Shim` below answers it like mpv would: it keeps the playlist, plays one entry at a time on
+// the engine, and turns the engine's events into mpv's (`start-file`, `file-loaded`, `end-file`,
+// `property-change`). Track ids follow mpv's (1, 2, ... per type), mapped to the container
+// stream indexes the engine uses. What mpv learns from the file but the engine needs before
+// opening it (the lock screen card, sidecar subtitles, whether it is music) comes with each
+// `loadfile` as the core's `x-patina-item` option.
 
 import Foundation
 import PlexKit
 
 nonisolated private let log = logger("player")
 
-/// The intro or credits in view, which the screen offers to skip (`Commands.skipMarker`).
-public nonisolated struct SkipMarker: Sendable, Equatable {
-    /// `intro` or `credits`.
-    public var kind: String
-    public var startMs: Int
-    public var endMs: Int
-    /// Skipping moves on to the next item (the final credits with something queued after, or
-    /// "stop after this"), rather than seeking past the marker.
-    public var skipsToNext: Bool
-
-    public init(kind: String, startMs: Int, endMs: Int, skipsToNext: Bool) {
-        self.kind = kind
-        self.startMs = startMs
-        self.endMs = endMs
-        self.skipsToNext = skipsToNext
-    }
-}
-
 public enum Player {
-    // MARK: Requests
-
     /// What to play.
-    public nonisolated struct PlayRequest: Sendable, Equatable {
+    public nonisolated struct PlayRequest: Sendable, Equatable, Encodable {
         public var item: Metadata
         /// Explicit bulk selection; disables automatic episode expansion.
         public var selection: [Metadata]
@@ -55,7 +29,7 @@ public enum Player {
         public var mediaIndex: Int?
         /// Play the item's radio station instead of the item (music).
         public var radio: Bool
-        /// A tuned Live TV session; always transcoded, never scrobbled.
+        /// A tuned Live TV session (`Commands.livetvWatch` plays those).
         public var live: Bool
         /// Quality preset id or label for this playback; the settings' otherwise.
         public var quality: String?
@@ -73,10 +47,25 @@ public enum Player {
             self.live = live
             self.quality = quality
         }
+
+        private enum Keys: String, CodingKey {
+            case item, selection, resume, shuffle, mediaIndex, radio, quality
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(item, forKey: .item)
+            try c.encode(selection, forKey: .selection)
+            try c.encode(resume, forKey: .resume)
+            try c.encode(shuffle, forKey: .shuffle)
+            try c.encodeIfPresent(mediaIndex.map { max($0, 0) }, forKey: .mediaIndex)
+            try c.encode(radio, forKey: .radio)
+            try c.encodeIfPresent(quality, forKey: .quality)
+        }
     }
 
     /// Remote-control commands for the running player.
-    public nonisolated enum Control: Sendable, Equatable {
+    public nonisolated enum Control: Sendable, Equatable, Encodable {
         case togglePause
         case play
         case pause
@@ -85,11 +74,33 @@ public enum Player {
         case stop
         case seekRelative(seconds: Double)
         case seekTo(seconds: Double)
+
+        private enum Keys: String, CodingKey {
+            case kind, seconds
+        }
+
+        /// The Rust shape: `{"kind": "seekTo", "seconds": 12}`.
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            switch self {
+            case .togglePause: try c.encode("togglePause", forKey: .kind)
+            case .play: try c.encode("play", forKey: .kind)
+            case .pause: try c.encode("pause", forKey: .kind)
+            case .next: try c.encode("next", forKey: .kind)
+            case .previous: try c.encode("previous", forKey: .kind)
+            case .stop: try c.encode("stop", forKey: .kind)
+            case .seekRelative(let s):
+                try c.encode("seekRelative", forKey: .kind)
+                try c.encode(s, forKey: .seconds)
+            case .seekTo(let s):
+                try c.encode("seekTo", forKey: .kind)
+                try c.encode(s, forKey: .seconds)
+            }
+        }
     }
 
-    /// Edits to the running queue. Entries are addressed by the `uid` sent in `QueueView`, which
-    /// stays stable while the queue is reordered.
-    public nonisolated enum QueueCommand: Sendable, Equatable {
+    /// Edits to the running queue. Entries are addressed by the `uid` sent in `QueueView`.
+    public nonisolated enum QueueCommand: Sendable, Equatable, Encodable {
         /// Queue an item (or every item of a container) next or at the end.
         case add(item: Metadata, next: Bool)
         case remove(uid: Int)
@@ -100,84 +111,53 @@ public enum Player {
         case shuffle(on: Bool)
         /// Quit when the current item ends instead of moving on.
         case stopAfter(on: Bool)
+
+        private enum Keys: String, CodingKey {
+            case kind, item, next, uid, before, on
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            switch self {
+            case .add(let item, let next):
+                try c.encode("add", forKey: .kind)
+                try c.encode(item, forKey: .item)
+                try c.encode(next, forKey: .next)
+            case .remove(let uid):
+                try c.encode("remove", forKey: .kind)
+                try c.encode(uid, forKey: .uid)
+            case .move(let uid, let before):
+                try c.encode("move", forKey: .kind)
+                try c.encode(uid, forKey: .uid)
+                try c.encodeIfPresent(before, forKey: .before)
+            case .jump(let uid):
+                try c.encode("jump", forKey: .kind)
+                try c.encode(uid, forKey: .uid)
+            case .shuffle(let on):
+                try c.encode("shuffle", forKey: .kind)
+                try c.encode(on, forKey: .on)
+            case .stopAfter(let on):
+                try c.encode("stopAfter", forKey: .kind)
+                try c.encode(on, forKey: .on)
+            }
+        }
     }
 
-    /// A track chosen in the player screen; ids are the engine's (`EngineTrack.id`).
+    /// A track picked in the player's screen.
     public nonisolated enum TrackChoice: Sendable, Equatable {
         case audio(Int)
         case subtitle(EngineSubtitle?)
     }
 
-    // MARK: State
-
-    /// Everything the playback loop waits for.
-    nonisolated enum Msg: Sendable {
-        /// An engine event, tagged with the load it belongs to.
-        case event(EngineEvent, gen: Int)
-        case control(Control)
-        case queue(QueueCommand)
-        case tune(Controls.Tune)
-        case skipMarker
-        case selectTrack(TrackChoice)
-        case `internal`(Internal)
-        case tick
-        case stateTick
-    }
-
-    /// Results of requests made off the loop, so slow answers never hold up the engine's events.
-    nonisolated enum Internal: Sendable {
-        /// The full item (markers, streams, chapters) of a queue entry; `timedOut` when playback
-        /// should not wait for it any longer.
-        case detail(uid: Int, item: Metadata?, timedOut: Bool)
-        /// The playable items behind something added to the queue.
-        case leaves(source: Metadata, next: Bool, result: Result<[Metadata], CoreError>)
-        /// Plex's play queue after items were added to it.
-        case added(uids: [Int], queue: MediaContainer?)
-        /// The items of the Plex play queue, to find what follows the end of the local one.
-        case upcoming([Metadata])
-        /// The engine could not start the load `gen` (and did not report `.failed`).
-        case loadFailed(gen: Int, error: any Error)
-    }
-
-    /// A playback loop: the queue's (`Run`) or the downloads' (`FilesRun`).
-    protocol Active: AnyObject {
-        var inbox: Channel<Msg> { get }
-        /// Closed when the loop is over.
-        var ended: Channel<Void> { get }
-        /// Queue edits go to this loop (not to a downloads playback).
-        var acceptsQueue: Bool { get }
-        /// A `.tick` / `.stateTick` from `ticker` is waiting in the inbox.
-        var tickQueued: Bool { get set }
-        var stateTickQueued: Bool { get set }
-    }
-
-    final class State {
-        var engine: (any PlaybackEngine)?
-        var active: (any Active)?
-        var nextUid = 1
-        /// Bumped for every load; engine events carry the value it had when they were sent.
-        var engineGen = 0
-        /// A position to start the next playback's first item from (retry, resuming a saved queue).
-        var startOffset: (String, Int)?
-    }
-
-    static func state(_ app: AppState) -> State {
-        app.local(State.self) { State() }
-    }
-
-    /// Give the core the app's engine (one for the app's lifetime). Its events and the lock
-    /// screen's commands go to whatever is playing.
+    /// Play through `engine`: the core's player drives it from now on.
     public static func attach(_ app: AppState, _ engine: any PlaybackEngine) {
-        let s = state(app)
-        s.engine = engine
-        engine.onEvent = { [weak s] event in
-            guard let s else { return }
-            s.active?.inbox.send(.event(event, gen: s.engineGen))
-        }
-        engine.onRemoteCommand = { [weak app] command in
-            guard let app else { return }
-            control(app, remoteControl(command))
-        }
+        app.shim = Shim(app: app, engine: engine)
+    }
+
+    /// Switch a track of what is playing; the core hears of it as mpv's `aid`/`sid` and saves
+    /// the choice to Plex.
+    static func selectTrack(_ app: AppState, _ choice: TrackChoice) {
+        app.shim?.select(choice)
     }
 
     /// The `control` command a lock screen or headphone command stands for.
@@ -194,1611 +174,651 @@ public enum Player {
         }
     }
 
-    /// Whether a player is running.
-    public static func isActive(_ app: AppState) -> Bool {
-        state(app).active != nil
-    }
-
-    static func uid(_ app: AppState) -> Int {
-        let s = state(app)
-        defer { s.nextUid += 1 }
-        return s.nextUid
-    }
-
-    // MARK: Commands
-
-    public static func play(_ app: AppState, _ req: PlayRequest) {
-        Failure.clear(app)
-        // The account and server this playback belongs to, for a failure reported after a switch.
-        let origin = app.session().map(Scope.of)
-        app.spawn {
-            do {
-                try await run(app, req, origin)
-            } catch is CancellationError {
-                return
-            } catch {
-                log.error("playback failed: \(errorText(error))")
-                app.setNowPlaying(nil)
-                app.setQueue(nil)
-                Controls.finished(app)
-                // Nothing was playing yet (no server, no queue, no engine): offer to try again.
-                let (kind, message) = Failure.explainError(error)
-                Failure.record(
-                    app,
-                    Failure.Report(
-                        item: req.item, error: message, kind: kind, phase: .start, positionMs: 0,
-                        mediaIndex: req.mediaIndex ?? 0,
-                        quality: req.quality ?? Config.playerQuality(app.settings().player).id,
-                        remaining: max(0, req.selection.count - 1), request: req, scope: origin))
-            }
-        }
-    }
-
-    /// Play, starting the first item at `offsetMs` instead of the position the server remembers.
-    public static func playFrom(_ app: AppState, _ req: PlayRequest, _ offsetMs: Int) {
-        if offsetMs > 0 { state(app).startOffset = (Metadata.ratingKey(req.item), offsetMs) }
-        play(app, req)
-    }
-
-    /// Drive the running player; nothing happens when nothing plays.
-    public static func control(_ app: AppState, _ cmd: Control) {
-        state(app).active?.inbox.send(.control(cmd))
-    }
-
-    /// The running queue's loop, if it is still going.
-    static func liveCommands(_ app: AppState) -> Channel<Msg>? {
-        guard let a = state(app).active, a.acceptsQueue, !a.inbox.closed else { return nil }
-        return a.inbox
-    }
-
-    /// Enqueue a selection together, including when no player is running yet.
-    public static func queueItems(_ app: AppState, _ items: [Metadata]) throws {
-        guard let first = items.first else { return }
-        guard items.allSatisfy({ queueKind($0) == queueKind(first) }) else {
-            throw CoreError("Select only video or only music for a queue.")
-        }
-        if let tx = liveCommands(app) {
-            for item in items where !tx.send(.queue(.add(item: item, next: false))) {
-                throw CoreError("Playback ended; try again.")
-            }
-        } else {
-            play(app, PlayRequest(item: first, selection: items))
-        }
-    }
-
-    /// Edit the running queue. Adding with nothing playing starts playback.
-    public static func queue(_ app: AppState, _ cmd: QueueCommand) {
-        if let tx = liveCommands(app) {
-            tx.send(.queue(cmd))
-        } else if case .add(let item, _) = cmd {
-            play(app, PlayRequest(item: item))
-        }
-    }
-
-    /// Change volume, speed, chapter, repeat or the sleep timer of the running player.
-    public static func tune(_ app: AppState, _ cmd: Controls.Tune) {
-        state(app).active?.inbox.send(.tune(cmd))
-    }
-
-    /// Skip the intro or credits in view (`NowPlaying.marker`).
-    public static func skipMarker(_ app: AppState) {
-        state(app).active?.inbox.send(.skipMarker)
-    }
-
-    /// Switch the audio or subtitle track, and save the choice to Plex when streams are synced.
-    public static func selectTrack(_ app: AppState, _ choice: TrackChoice) {
-        state(app).active?.inbox.send(.selectTrack(choice))
-    }
-
-    /// Stop playback when Patina quits or moves away for good, and wait (a few seconds at most)
-    /// for the last reports to reach Plex.
-    public static func shutdown(_ app: AppState) async {
-        if let a = state(app).active {
-            a.inbox.send(.control(.stop))
-            let ended = Task { await a.ended.recv() }
-            let timer = Task {
-                try? await Task.sleep(for: .seconds(3))
-                ended.cancel()
-            }
-            _ = await ended.value
-            timer.cancel()
-        }
-        await Report.flush(5000)
-    }
-
-    // MARK: Queues
-
-    struct Queue {
-        var items: [Metadata]
-        var start: Int
-        var kind: String
-        var id: Int?
-    }
-
-    public nonisolated static func queueKind(_ item: Metadata) -> String {
-        switch Metadata.kind(item) {
-        case "track", "album", "artist": "audio"
-        case "photo", "photoalbum": "photo"
-        case "playlist":
-            switch item.playlistType {
-            case "audio": "audio"
-            case "photo": "photo"
-            default: "video"
-            }
-        default: "video"
-        }
-    }
-
-    static func buildQueue(_ server: PlexServer, _ req: PlayRequest, _ settings: PlayerSettings) async throws -> Queue {
-        let item = req.item
-        if req.live { return Queue(items: [item], start: 0, kind: "video", id: nil) }
-        let rk = Metadata.ratingKey(item)
-        let kind = queueKind(item)
-        var pq = PlayQueueRequest(kind: kind, shuffle: req.shuffle)
-        if !req.selection.isEmpty {
-            pq.uri = server.itemUri(req.selection.map(Metadata.ratingKey))
-        } else if req.radio {
-            if let station = (try? await server.station(rk))?.key {
-                pq.uri = server.libraryUri(station)
-            } else {
-                // No sonic analysis: shuffle the artist instead.
-                let artist: String? =
-                    switch Metadata.kind(item) {
-                    case "track": item.grandparentRatingKey
-                    case "album": item.parentRatingKey
-                    default: rk
-                    }
-                pq.uri = server.itemUri([artist ?? rk])
-                pq.shuffle = true
-            }
-            pq.kind = "audio"
-        } else {
-            switch Metadata.kind(item) {
-            case "playlist":
-                pq.playlistId = rk
-            case "collection":
-                let children = try await server.collectionItems(rk).metadata
-                pq.uri = server.itemUri(children.map(Metadata.ratingKey))
-            case "show", "season", "artist", "album":
-                pq.uri = server.itemUri([rk])
-                if !req.shuffle { pq.key = Metadata.onDeckItem(item)?.key }
-            default:
-                pq.uri = server.itemUri([rk])
-                pq.key = item.key
-                pq.continuous = Metadata.kind(item) == "episode" && settings.continuous
-            }
+    /// What the core says about an item, beyond its URL (`x-patina-item`).
+    nonisolated struct Hint: Decodable, Sendable {
+        nonisolated struct Sidecar: Decodable, Sendable {
+            var url: String
+            var title: String?
+            var language: String?
+            var forced: Bool?
+            var hearingImpaired: Bool?
+            var format: String?
         }
 
-        var mc: MediaContainer?
-        var err: (any Error)?
-        do {
-            mc = try await server.createPlayQueue(pq)
-        } catch {
-            err = error
-        }
-        if let mc, !mc.metadata.isEmpty {
-            // An explicit selection starts at the requested item; otherwise Plex says where.
-            var start =
-                !req.selection.isEmpty && item.ratingKey != nil
-                ? mc.metadata.firstIndex { $0.ratingKey == item.ratingKey } : nil
-            if start == nil {
-                start = mc.metadata.firstIndex {
-                    $0.playQueueItemID != nil && $0.playQueueItemID == mc.playQueueSelectedItemID
-                }
-            }
-            return Queue(items: mc.metadata, start: start ?? 0, kind: kind, id: mc.playQueueID)
-        }
-        if !req.selection.isEmpty {
-            var items: [Metadata] = []
-            for it in req.selection { items += try await leaves(server, it) }
-            if items.isEmpty { throw CoreError("nothing to play") }
-            return Queue(items: items, start: 0, kind: kind, id: nil)
-        }
-        if Metadata.isPlayable(item) { return Queue(items: [item], start: 0, kind: kind, id: nil) }
-        guard let err else { throw CoreError("nothing to play") }
-        throw chained(err, "creating play queue")
+        var title: String?
+        var subtitle: String?
+        var artwork: String?
+        var durationMs: Int?
+        var audioOnly: Bool?
+        var live: Bool?
+        var externalSubtitles: [Sidecar]?
     }
 
-    /// The playable items of an item: itself, or everything below a container.
-    static func leaves(_ server: PlexServer, _ item: Metadata) async throws -> [Metadata] {
-        if Metadata.isPlayable(item) { return [item] }
-        let rk = Metadata.ratingKey(item)
-        let children: [Metadata]
-        switch Metadata.kind(item) {
-        case "playlist":
-            children = try await server.playlistItems(rk, start: 0, size: 5000).metadata
-        case "collection":
-            children = try await server.collectionItems(rk).metadata
-        default:
-            return try await server.allLeaves(rk).metadata
-        }
-        var out: [Metadata] = []
-        for child in children {
-            if Metadata.isPlayable(child) {
-                out.append(child)
-            } else {
-                out += try await server.allLeaves(Metadata.ratingKey(child)).metadata
-            }
-        }
-        return out
-    }
-
-    nonisolated static func partOf(_ item: Metadata, _ mediaIndex: Int) -> Part? {
-        (item.media.indices.contains(mediaIndex) ? item.media[mediaIndex] : item.media.first)?.part.first
-    }
-
-    /// Whether `item` plays through the transcoder rather than from its file.
-    nonisolated static func transcoded(_ item: Metadata, _ quality: Quality, _ live: Bool) -> Bool {
-        live || (quality.kbps != nil && ["movie", "episode", "clip", "trailer"].contains(Metadata.kind(item)))
-    }
-
-    struct Loaded {
-        var url: URL
-        var transcodeSession: String?
-    }
-
-    /// Where the engine reads `item`: its file (direct play, the token in the headers), or an
-    /// HLS stream from Plex's transcoder.
-    static func mediaUrl(_ server: PlexServer, _ item: Metadata, _ mediaIndex: Int, _ quality: Quality, _ live: Bool)
-        throws -> Loaded
-    {
-        if transcoded(item, quality, live) {
-            let session = UUID().uuidString.lowercased()
-            guard let key = item.key else { throw CoreError("item has no key") }
-            let url = try server.transcodeUrl(
-                key,
-                options: TranscodeOptions(
-                    session: session, mediaIndex: mediaIndex, maxVideoBitrate: quality.kbps,
-                    videoResolution: quality.kbps != nil ? quality.resolution : nil, subtitles: "burn",
-                    protocol: "hls"))
-            return Loaded(url: url, transcodeSession: session)
-        }
-        guard let part = partOf(item, mediaIndex) else {
-            throw CoreError("\"\(Metadata.title(item))\" has no playable file")
-        }
-        guard let key = part.key else { throw CoreError("media part has no key") }
-        return Loaded(url: try server.url(key), transcodeSession: nil)
-    }
-
-    /// What the lock screen shows for `item`.
-    static func card(_ server: PlexServer?, _ item: Metadata) -> NowPlayingCard {
-        let subtitle: String? =
-            switch Metadata.kind(item) {
-            case "episode": "\(item.grandparentTitle ?? "") · \(Metadata.episodeCode(item))"
-            case "track": [item.grandparentTitle, item.parentTitle].compactMap { $0 }.joined(separator: " — ")
-            default: item.year.map(String.init)
-            }
-        let artwork = Metadata.poster(item).flatMap { try? server?.imageUrl($0, width: 600, height: 600) }
-        return NowPlayingCard(
-            title: Metadata.title(item), subtitle: subtitle, artwork: artwork,
-            durationSeconds: item.duration.map { Double($0) / 1000 })
-    }
-
-    // MARK: The queue's playback loop
-
-    /// One entry of the queue, in play order.
+    /// One entry of the core's playlist.
     struct Entry {
-        var uid: Int
-        var item: Metadata
-        var mediaIndex: Int
-        var url: URL
-        var transcodeSession: String?
+        var id: Int
+        var url: String
+        var title: String?
+        var start: Double?
+        var hint: Hint?
+
+        var sidecars: [Hint.Sidecar] { hint?.externalSubtitles ?? [] }
     }
 
-    /// Per-item playback state.
-    final class Current {
-        let uid: Int
-        var item: Metadata
-        let mediaIndex: Int
-        let url: URL
-        let transcodeSession: String?
-        /// Where the engine is told to start.
-        let startMs: Int
-        var timeMs = 0
-        var durationMs: Int
-        var paused = false
-        var reachedEnd = false
-        /// Ignore track changes until this instant (we are applying Plex's choice).
-        var applyingUntil = ContinuousClock.now + .seconds(3)
-        /// `EngineLoad.externalSubtitles` index -> Plex stream id.
-        var sidecars: [Int: Int] = [:]
-        var activeMarker: Marker?
-        var promptedMarker: Int?
-        /// In the closing credits or last seconds, with something queued after.
-        var ending = false
-        var lastUi = ContinuousClock.now - .seconds(5)
-        /// The engine load this item is (`State.engineGen`), once it was asked for.
-        var gen: Int?
-        var loadStarted = false
-        /// The engine opened the item.
-        var loaded = false
-        /// The full item (markers, streams, chapters) is still being fetched.
-        var detailPending: Bool
-        /// The engine opened the item before the full item arrived: apply Plex's streams once it does.
-        var streamsPending = false
-        /// The tracks the engine plays, as last seen (to notice changes worth saving to Plex).
-        var audio: Int?
-        var subtitle: EngineSubtitle?
-        /// When the position was last saved locally.
-        var checkpointAt = ContinuousClock.now
-
-        /// The state of an item as it starts: from the queue entry alone, since the full item is
-        /// fetched afterwards.
-        init(_ e: Entry, startMs: Int) {
-            uid = e.uid
-            item = e.item
-            mediaIndex = e.mediaIndex
-            url = e.url
-            transcodeSession = e.transcodeSession
-            self.startMs = startMs
-            timeMs = startMs
-            durationMs = e.item.duration ?? 0
-            detailPending = e.item.ratingKey != nil && Metadata.kind(e.item) != "photo"
-        }
-    }
-
-    final class Run: Active {
-        let app: AppState
-        let server: PlexServer
-        /// Machine id of `server` when it is not the session's own; queue items are tagged with it.
-        let serverTag: String?
-        let scope: Scope
-        /// The account and connected server when playback started (`scope` is the item's server).
-        let origin: Scope?
-        let settings: PlayerSettings
-        let quality: Quality
+    /// Answers the core's player like mpv, on the app's engine.
+    final class Shim {
+        private weak var app: AppState?
         let engine: any PlaybackEngine
-        let kind: String
-        let live: Bool
-        let playQueueId: Int?
-        let inbox = Channel<Msg>()
-        let ended = Channel<Void>()
-        var acceptsQueue: Bool { true }
-        var entries: [Entry] = []
-        var cur: Current?
-        /// Entry order before shuffling, to restore it.
-        var unshuffled: [Int]?
-        var stopAfter = false
-        /// "Stop after this" was turned on by the sleep timer's "end of item".
-        var sleepItem = false
-        var playedAny = false
-        /// Volume, speed, chapters and diagnostics, published as they change.
-        let tracker: Controls.Tracker
-        /// The last item ended with nothing after it.
-        var finishedQueue = false
-        /// Items that failed one after the other.
-        var failuresInARow = 0
-        /// Playback of this rating key restarted from a local checkpoint at this position.
-        var recovered: (String, Int)?
-        /// Where the first item was told to start, for a failure before it loaded.
-        var initialStart: (String, Int)?
-        /// More of the Plex queue is being fetched.
-        var extending = false
-        /// Playback is over (mpv's `quit`): the loop ends after the message being handled.
-        var quitting = false
-        /// A timer message is waiting in the inbox.
-        var tickQueued = false
-        var stateTickQueued = false
+        /// The core's connection; requests on any other are stale.
+        private var conn: UInt64?
+        private var headers: [String: String] = [:]
+        /// Observed properties: name to the core's id.
+        private var observed: [String: Int] = [:]
+        /// Every property's value now, and what the core was last told.
+        private var props: [String: JSONValue] = [:]
+        private var told: [String: JSONValue] = [:]
+        private var playlist: [Entry] = []
+        private var nextEntry = 1
+        private var pos = -1
+        /// An entry is open (or opening) in the engine.
+        private var playing = false
+        private var loadTask: Task<Void, Never>?
+        private var loadGeneration = 0
+        private var tracks: [EngineTrack] = []
+        private var chapters: [EngineChapter] = []
+        /// Events raised while a request is handled go out after its reply, like mpv's.
+        private var handling = false
+        private var held: [JSONValue] = []
 
-        init(
-            app: AppState, server: PlexServer, serverTag: String?, scope: Scope, origin: Scope?,
-            settings: PlayerSettings, quality: Quality, engine: any PlaybackEngine, kind: String, live: Bool,
-            playQueueId: Int?, tracker: Controls.Tracker
-        ) {
+        init(app: AppState, engine: any PlaybackEngine) {
             self.app = app
-            self.server = server
-            self.serverTag = serverTag
-            self.scope = scope
-            self.origin = origin
-            self.settings = settings
-            self.quality = quality
             self.engine = engine
-            self.kind = kind
-            self.live = live
-            self.playQueueId = playQueueId
-            self.tracker = tracker
-        }
-
-        private func post(_ msg: Internal) {
-            inbox.send(.internal(msg))
-        }
-
-        var reports: Bool {
-            kind != "photo" && !live
-        }
-
-        func indexOf(_ uid: Int) -> Int? {
-            entries.firstIndex { $0.uid == uid }
-        }
-
-        var curIndex: Int? {
-            cur.flatMap { indexOf($0.uid) }
-        }
-
-        var hasNext: Bool {
-            guard let i = curIndex else { return false }
-            return i + 1 < entries.count
-        }
-
-        func hasNextAfter(_ uid: Int) -> Bool {
-            guard let i = indexOf(uid) else { return false }
-            return i + 1 < entries.count
-        }
-
-        /// Add an item to the queue at `index` (the end when `nil`).
-        @discardableResult
-        func insert(_ itemIn: Metadata, _ mediaIndex: Int, _ index: Int?) throws -> Int {
-            var item = itemIn
-            Metadata.setServerId(&item, serverTag)
-            let loaded = try mediaUrl(server, item, mediaIndex, quality, live)
-            let entry = Entry(
-                uid: uid(app), item: item, mediaIndex: mediaIndex, url: loaded.url,
-                transcodeSession: loaded.transcodeSession)
-            if let index, index < entries.count {
-                entries.insert(entry, at: index)
-            } else {
-                entries.append(entry)
-            }
-            return entry.uid
-        }
-
-        /// Save the automatic track choice of queued items that will be transcoded, in the
-        /// background: the transcoder plays the server's selection when the item gets its turn.
-        func saveTracksLater(_ itemsIn: [(Metadata, Int)]) {
-            let items = itemsIn.filter { !live && transcoded($0.0, quality, false) }
-            guard !items.isEmpty else { return }
-            let (scope, server, paths) = (scope, server, app.paths)
-            app.spawn {
-                // `for_each_concurrent(4, ..)`
-                try await Ops.Util.eachCompleted(
-                    items.map { Pair(item: $0.0, mediaIndex: $0.1) }, 4,
-                    { p in
-                        do {
-                            try await Prefs.saveAuto(paths, scope, server, p.item, p.mediaIndex)
-                        } catch {
-                            log.debug("could not save automatic track choice: \(errorText(error))")
-                        }
-                    }, { _, _ in })
+            resetProps()
+            engine.onEvent = { [weak self] event in self?.onEngine(event) }
+            engine.onRemoteCommand = { [weak app] command in
+                guard let app else { return }
+                Commands.control(app, command: Player.remoteControl(command))
             }
         }
 
-        func emitQueue() {
-            app.setQueue(
-                QueueView(
-                    items: entries.map { QueueItem(uid: $0.uid, item: $0.item) }, current: cur?.uid,
-                    shuffled: unshuffled != nil, stopAfter: stopAfter))
-            let i = curIndex
-            let wraps = Controls.repeat(app) == .all && !entries.isEmpty
-            engine.setRemoteQueue(
-                hasPrevious: (i ?? 0) > 0 || wraps, hasNext: i.map { $0 + 1 < entries.count } ?? false || wraps)
+        private func resetProps() {
+            props = [
+                "playlist-pos": -1, "playlist-count": 0, "idle-active": true, "eof-reached": false,
+                "pause": false, "time-pos": nil, "duration": nil, "aid": false, "sid": false,
+                "volume": props["volume"] ?? 100, "mute": props["mute"] ?? false, "speed": 1,
+                "loop-file": "no", "loop-playlist": "no", "keep-open": "no", "chapter-list": [], "chapter": nil,
+                "paused-for-cache": false, "cache-buffering-state": nil, "demuxer-cache-duration": nil,
+                "hwdec-current": nil, "frame-drop-count": 0, "decoder-frame-drop-count": 0,
+            ]
+            told = [:]
+            observed = [:]
         }
 
-        func marker(_ c: Current) -> SkipMarker? {
-            guard let m = c.activeMarker, let start = m.startTimeOffset, let end = m.endTimeOffset else { return nil }
-            let kind = m.type ?? "intro"
-            return SkipMarker(
-                kind: kind, startMs: start, endMs: end, skipsToNext: kind == "credits" && m.final && (hasNext || stopAfter))
+        // MARK: The connection
+
+        /// The core opened a connection: a new playback.
+        func open(_ id: UInt64) {
+            if let old = conn, old != id { close(notify: true) }
+            conn = id
+            headers = [:]
+            playlist = []
+            pos = -1
+            resetProps()
         }
 
-        func publish() {
-            guard let c = cur else { return }
-            c.lastUi = .now
-            app.setNowPlaying(
-                NowPlaying(
-                    item: c.item, positionMs: c.timeMs, durationMs: c.durationMs, paused: c.paused,
-                    transcoding: c.transcodeSession != nil, queueLen: entries.count, queuePos: curIndex ?? 0,
-                    uid: c.uid, ending: c.ending, stopAfter: stopAfter, live: live, local: false, marker: marker(c)))
+        /// End the connection: stop the engine and tell the core it is gone.
+        private func close(notify: Bool) {
+            stopEngine()
+            if notify, let id = conn { app?.engineClose(id) }
+            conn = nil
+            playlist = []
+            pos = -1
         }
 
-        /// Tell Plex about the current state of an item. Never waits for the answer.
-        func report(_ c: Current, _ state: TimelineState) {
-            if let op = timelineAt(c, state, c.timeMs) { Report.reporter().send(server, op) }
+        private func write(_ value: JSONValue) {
+            guard let id = conn else { return }
+            app?.engineReceive(id, value.serialized())
         }
 
-        /// Views refetch watch state once Plex has the last reports.
-        func refreshAfterReports() {
-            let app = app
-            app.spawn {
-                await Report.flush(20_000)
-                app.bump()
-            }
+        private func event(_ value: JSONValue) {
+            if handling { held.append(value) } else { write(value) }
         }
 
-        /// Save the local position of the playing item and the queue around it.
-        func checkpoint() {
-            guard reports, let c = cur else { return }
-            c.checkpointAt = .now
-            if c.timeMs > 0, let rk = c.item.ratingKey {
-                do {
-                    try Recovery.saveCheckpoint(app.paths, scope, rk, c.timeMs, c.durationMs)
-                } catch {
-                    log.debug("could not save the playback position: \(errorText(error))")
-                }
-            }
-        }
-
-        func persistQueue() {
-            guard reports, let index = curIndex, let c = cur else { return }
-            let (range, current) = Recovery.window(entries.count, index)
-            let queue = SavedQueue(
-                account: scope.account, server: scope.server, savedAt: Offline.now(), kind: kind,
-                items: entries[range].map { Recovery.slim($0.item) }, current: current, positionMs: c.timeMs,
-                quality: quality.id)
+        /// A request from the core.
+        func receive(_ id: UInt64, _ line: String) {
+            guard id == conn else { return }
+            guard let request = try? JSONDecoder().decode(JSONValue.self, from: Data(line.utf8)),
+                let args = request["command"]?.arrayValue
+            else { return }
+            let requestId = request["request_id"] ?? .null
+            handling = true
+            let result: Result<JSONValue, ShimError>
             do {
-                try Recovery.saveQueue(app.paths, scope, queue)
+                result = .success(try run(args))
+            } catch let e as ShimError {
+                result = .failure(e)
             } catch {
-                log.debug("could not save the queue: \(errorText(error))")
+                result = .failure(ShimError(errorText(error)))
             }
+            handling = false
+            switch result {
+            case .success(let data): write(["request_id": requestId, "error": "success", "data": data])
+            case .failure(let e): write(["request_id": requestId, "error": .string(e.text)])
+            }
+            let events = held
+            held = []
+            events.forEach(write)
+            if args.first?.stringValue == "quit" { close(notify: true) }
         }
 
-        // MARK: Moving through the queue
+        nonisolated struct ShimError: Error {
+            var text: String
+            init(_ text: String) { self.text = text }
+        }
 
-        /// Play the entry at `index` from `startMs`; `nil` (or an index past the end) only
-        /// leaves the current item. Also restarts the current entry (repeat one).
-        func go(_ index: Int?, startMs: Int = 0) {
-            let old = cur
-            cur = nil
-            if let old { finish(old, false) }
-            if stopAfter { setStopAfter(false) }
-            guard let index, entries.indices.contains(index) else { return }
-            let c = Current(entries[index], startMs: startMs)
-            cur = c
-            beginItemState()
-            publish()
-            emitQueue()
-            if reports { report(c, .playing) }
-            persistQueue()
-            if index + 1 == entries.count { extendFromPlex() }
-            if c.detailPending {
-                // Queue entries lack markers and sometimes streams; fetch the full item, but
-                // never hold up playback for long.
-                let (server, key, uid) = (server, Metadata.ratingKey(c.item), c.uid)
-                let inbox = inbox
-                Task {
-                    let item = try? await server.metadata(key, opts: .playback())
-                    inbox.send(.internal(.detail(uid: uid, item: item, timedOut: false)))
+        private func run(_ args: [JSONValue]) throws -> JSONValue {
+            let name = args.first?.stringValue ?? ""
+            func arg(_ i: Int) -> JSONValue { i < args.count ? args[i] : .null }
+            switch name {
+            case "observe_property":
+                guard let id = arg(1).intValue, let prop = arg(2).stringValue else { throw ShimError("invalid parameter") }
+                observed[prop] = id
+                told[prop] = nil
+                tell(prop)
+                return .null
+            case "get_property":
+                return try get(arg(1).stringValue ?? "")
+            case "set_property":
+                try set(arg(1).stringValue ?? "", arg(2))
+                return .null
+            case "loadfile":
+                return try loadfile(arg(1).stringValue ?? "", arg(2).stringValue ?? "replace", arg(3).intValue, arg(4).stringValue ?? "")
+            case "playlist-move":
+                guard let from = arg(1).intValue, let to = arg(2).intValue else { throw ShimError("invalid parameter") }
+                try move(from, to)
+                return .null
+            case "playlist-remove":
+                guard let index = arg(1).intValue else { throw ShimError("invalid parameter") }
+                try remove(index)
+                return .null
+            case "playlist-next":
+                if pos + 1 < playlist.count {
+                    play(pos + 1)
+                } else if arg(1).stringValue == "force" {
+                    finishPlaylist()
+                } else {
+                    throw ShimError("error running command")
                 }
-                Task {
-                    try? await Task.sleep(for: .seconds(4))
-                    inbox.send(.internal(.detail(uid: uid, item: nil, timedOut: true)))
+                return .null
+            case "playlist-prev":
+                guard pos > 0 else { throw ShimError("error running command") }
+                play(pos - 1)
+                return .null
+            case "cycle":
+                if arg(1).stringValue == "pause" { setPaused(!(props["pause"]?.boolValue ?? false)) }
+                return .null
+            case "seek":
+                guard let amount = arg(1).doubleValue else { throw ShimError("invalid parameter") }
+                seek(amount, relative: arg(2).stringValue != "absolute")
+                return .null
+            case "sub-add":
+                try subAdd(arg(1).stringValue ?? "", flags: arg(2).stringValue ?? "select")
+                return .null
+            case "quit":
+                stopEngine()
+                return .null
+            case "keybind", "show-text", "script-message", "stop":
+                if name == "stop" { finishPlaylist() }
+                return .null
+            default:
+                throw ShimError("unsupported command \(name)")
+            }
+        }
+
+        // MARK: Properties
+
+        /// Tell the core about a property if it observes it and the value changed.
+        private func tell(_ prop: String) {
+            guard let id = observed[prop] else { return }
+            let value = props[prop] ?? .null
+            if let last = told[prop], last == value { return }
+            told[prop] = value
+            event(["event": "property-change", "id": .number(Double(id)), "name": .string(prop), "data": value])
+        }
+
+        private func update(_ prop: String, _ value: JSONValue) {
+            props[prop] = value
+            tell(prop)
+        }
+
+        private func get(_ prop: String) throws -> JSONValue {
+            if prop == "track-list" { return trackList() }
+            if prop.hasPrefix("playlist/") {
+                let parts = prop.split(separator: "/")
+                guard parts.count == 3, let i = Int(parts[1]), playlist.indices.contains(i) else {
+                    throw ShimError("property unavailable")
                 }
-            } else {
-                startLoad(c)
-            }
-        }
-
-        /// Ask the engine to play `c`, with Plex's audio and subtitle choice (and the automatic
-        /// playback preferences) unless it is transcoded.
-        func startLoad(_ c: Current) {
-            guard !c.loadStarted else { return }
-            c.loadStarted = true
-            c.applyingUntil = .now + .seconds(3)
-            let info = server.clientInfo
-            var request = EngineLoad(
-                url: c.url, startSeconds: Double(c.startMs) / 1000,
-                httpHeaders: [
-                    "X-Plex-Token": server.token, "X-Plex-Client-Identifier": info.identifier,
-                    "X-Plex-Product": info.product,
-                ], audioOnly: kind == "audio", live: live, nowPlaying: card(server, c.item))
-            if settings.syncStreams && c.transcodeSession == nil {
-                Prefs.applyAuto(app, scope, server, &c.item, c.mediaIndex)
-                applyPlexStreams(server, &request, c)
-            }
-            let s = state(app)
-            let engine = engine
-            let inbox = inbox
-            Task { [weak self] in
-                // Nothing else ran since `go`, unless the queue moved on: then this item is not loaded.
-                guard let self, self.cur === c, !self.quitting else { return }
-                s.engineGen += 1
-                let gen = s.engineGen
-                c.gen = gen
-                do {
-                    try await engine.load(request)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    inbox.send(.internal(.loadFailed(gen: gen, error: error)))
-                }
-            }
-        }
-
-        /// The playing item's per-file state for the front ends: chapters from Plex and a
-        /// recovered position.
-        func beginItemState() {
-            tracker.newItem(cur?.item.chapter ?? [])
-            let c = cur
-            let recovered = c.flatMap { c in
-                self.recovered.flatMap { $0.0 == Metadata.ratingKey(c.item) ? $0.1 : nil }
-            }
-            tracker.recoveredFrom(recovered)
-            tracker.publish(app, true)
-        }
-
-        /// The item played to its end or failed: what mpv's playlist would do next.
-        func onEnd(_ c: Current, completed: Bool, failed: (String, EngineFailureKind?)?) {
-            cur = nil
-            c.reachedEnd = c.reachedEnd || completed
-            let rep = Controls.repeat(app)
-            if completed && !hasNextAfter(c.uid) && rep == .off { finishedQueue = true }
-            if let failed { onFailure(c, failed.0, failed.1) }
-            finish(c, completed)
-            if quitting { return }
-            if completed && (Controls.sleepAtItemEnd(app) || stopAfter) {
-                quitting = true
-                return
-            }
-            guard let i = indexOf(c.uid) else {
-                quitting = true
-                return
-            }
-            if completed && rep == .one {
-                go(i)
-            } else if i + 1 < entries.count {
-                go(i + 1)
-            } else if rep == .all {
-                go(0)
-            } else {
-                // Playback is over once the queue is done, or after every item failed.
-                quitting = true
-            }
-        }
-
-        /// The engine gave up on an item: tell the front end why, and what can be done.
-        func onFailure(_ c: Current, _ error: String?, _ engineKind: EngineFailureKind?) {
-            failuresInARow += 1
-            let upcoming = indexOf(c.uid).map { entries[$0...].map(\.item) } ?? []
-            let remaining = max(0, upcoming.count - 1)
-            // Where trying again picks up: the playhead, or for a file that never started, where it was meant to start.
-            let position =
-                c.loaded && c.timeMs > 0
-                ? c.timeMs : initialStart.flatMap { $0.0 == Metadata.ratingKey(c.item) ? $0.1 : nil } ?? c.timeMs
-            let request = PlayRequest(
-                item: upcoming.first ?? c.item, selection: upcoming.count > 1 ? upcoming : [], resume: true,
-                mediaIndex: c.mediaIndex, live: live, quality: quality.id)
-            Failure.record(
-                app,
-                Failure.Report(
-                    item: c.item, error: error, engineKind: engineKind ?? .other, phase: c.loaded ? .playing : .start,
-                    positionMs: position, mediaIndex: c.mediaIndex, quality: quality.id, remaining: remaining,
-                    request: request, scope: origin))
-            // Everything failing in turn (or one item failing over and over under repeat-all) ends playback.
-            if failuresInARow >= max(entries.count, 1) { quitting = true }
-        }
-
-        // MARK: Engine events
-
-        func onEvent(_ ev: EngineEvent, _ gen: Int) async {
-            // Events of an item the queue has moved on from.
-            guard let c = cur, c.gen == gen else { return }
-            switch ev {
-            case .loaded(let duration, _, let chapters):
-                playedAny = true
-                failuresInARow = 0
-                if let failed = Failure.current(app), failed.item.ratingKey != c.item.ratingKey {
-                    // Playback moved on to something else that works.
-                    Failure.clear(app)
-                }
-                c.loaded = true
-                if let duration, duration > 0 { c.durationMs = Int(duration * 1000) }
-                tracker.onChapters(chapters)
-                // The engine starts each item at normal speed; the speed chosen carries over.
-                if tracker.speed != 1 {
-                    engine.setRate(tracker.speed)
-                    tracker.speed = min(tracker.speed, max(engine.maxRate, 0.25))
-                }
-                c.applyingUntil = .now + .milliseconds(1500)
-                if c.streamsPending {
-                    c.streamsPending = false
-                    await applyLateStreams(c)
-                }
-                tracker.publish(app, true)
-                publish()
-            case .time(let seconds):
-                await onTime(Int(seconds * 1000))
-            case .paused(let paused):
-                guard paused != c.paused else { return }
-                c.paused = paused
-                publish()
-                if reports { report(c, paused ? .paused : .playing) }
-                checkpoint()
-                persistQueue()
-            case .diagnostics(let d):
-                tracker.publish(app, tracker.onDiagnostics(d))
-            case .audioTrack(let id):
-                guard id != c.audio else { return }
-                c.audio = id
-                if let id, settings.syncStreams, c.transcodeSession == nil, ContinuousClock.now > c.applyingUntil {
-                    syncStreamChoice(c, .audio(id))
-                }
-            case .subtitleTrack(let sub):
-                guard sub != c.subtitle else { return }
-                c.subtitle = sub
-                if settings.syncStreams, c.transcodeSession == nil, ContinuousClock.now > c.applyingUntil {
-                    syncStreamChoice(c, .subtitle(sub))
-                }
-            case .ended:
-                onEnd(c, completed: true, failed: nil)
-            case .failed(let message, let kind):
-                onEnd(c, completed: false, failed: (message, kind))
-            }
-        }
-
-        func onTime(_ t: Int) async {
-            tracker.onTime(t)
-            guard let c = cur else { return }
-            let nextTitle = curIndex.flatMap { i in i + 1 < entries.count ? Metadata.fullTitle(entries[i + 1].item) : nil }
-            let video = kind == "video" && !live
-            c.timeMs = t
-            let inCredits = c.item.marker.contains {
-                $0.type == "credits" && $0.final && ($0.startTimeOffset.map { $0 <= t } ?? false)
-            }
-            let nearEnd = c.durationMs > 0 && c.durationMs - t < 30_000
-            let ending = nextTitle != nil && video && (inCredits || nearEnd)
-            let changed = ending != c.ending
-            c.ending = ending
-            let checkpointDue = ContinuousClock.now - c.checkpointAt >= .seconds(5)
-            let markerChanged = await handleMarkers()
-            let stale = cur.map { ContinuousClock.now - $0.lastUi >= .milliseconds(900) } ?? false
-            if changed || markerChanged || stale { publish() }
-            if checkpointDue { checkpoint() }
-        }
-
-        func tick() {
-            guard let c = cur else { return }
-            if reports { report(c, c.paused ? .paused : .playing) }
-            if let session = c.transcodeSession { Report.reporter().send(server, .pingTranscode(session: session)) }
-            persistQueue()
-        }
-
-        /// An item ended (or was left). Never waits for Plex: the reports go to the worker.
-        func finish(_ c: Current, _ completed: Bool) {
-            guard reports else { return }
-            let progress = c.durationMs > 0 ? Double(c.timeMs) / Double(c.durationMs) : 0
-            let watched = completed || c.reachedEnd || progress >= settings.watchedThreshold
-            let timeMs = watched && c.durationMs > 0 ? c.durationMs : c.timeMs
-            if let op = timelineAt(c, .stopped, timeMs) { Report.reporter().send(server, op) }
-            if watched, let rk = c.item.ratingKey { Report.reporter().send(server, .scrobble(ratingKey: rk)) }
-            if let rk = c.item.ratingKey {
-                do {
-                    if watched {
-                        try Recovery.clearCheckpoint(app.paths, scope, rk)
-                    } else {
-                        try Recovery.saveCheckpoint(app.paths, scope, rk, c.timeMs, c.durationMs)
-                    }
-                } catch {
-                    log.debug("could not update the playback position: \(errorText(error))")
+                switch parts[2] {
+                case "id": return .number(Double(playlist[i].id))
+                case "filename": return .string(playlist[i].url)
+                case "title": return JSONValue(playlist[i].title)
+                default: throw ShimError("property unavailable")
                 }
             }
-            refreshAfterReports()
+            if prop == "time-pos", playing { return .number(engine.positionSeconds) }
+            guard let value = props[prop] else { throw ShimError("property unavailable") }
+            return value
         }
 
-        /// Follow the markers: which one is in view, and skip it when the settings say so.
-        /// Returns whether the marker in view changed.
-        func handleMarkers() async -> Bool {
-            guard let c = cur else { return false }
-            let t = c.timeMs
-            let marker = c.item.marker.first {
-                ($0.type == "intro" || $0.type == "credits") && ($0.startTimeOffset ?? Int.max) <= t
-                    && t < ($0.endTimeOffset ?? 0) - 1000
-            }
-            let changed = marker?.id != c.activeMarker?.id || (marker == nil) != (c.activeMarker == nil)
-            c.activeMarker = marker
-            guard let marker, c.promptedMarker != marker.id else { return changed }
-            c.promptedMarker = marker.id
-            let auto = marker.type == "intro" ? settings.autoSkipIntro : settings.autoSkipCredits
-            if auto { await skipMarker(marker) }
-            return true
-        }
-
-        func skipMarker(_ m: Marker) async {
-            let isCredits = m.type == "credits"
-            guard let c = cur else { return }
-            c.activeMarker = nil
-            if isCredits && m.final && (hasNext || stopAfter) {
-                c.reachedEnd = true
-                if stopAfter {
-                    quitting = true
-                } else if let i = curIndex {
-                    go(i + 1)
+        private func set(_ prop: String, _ value: JSONValue) throws {
+            switch prop {
+            case "http-header-fields":
+                headers = [:]
+                for line in value.arrayValue ?? [] {
+                    guard let text = line.stringValue, let colon = text.firstIndex(of: ":") else { continue }
+                    let key = text[..<colon].trimmingCharacters(in: .whitespaces)
+                    let v = text[text.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    headers[key] = v
                 }
-                return
-            }
-            if let end = m.endTimeOffset {
-                await engine.seek(toSeconds: Double(end) / 1000)
-                publish()
+            case "playlist-pos":
+                guard let i = value.intValue else { throw ShimError("invalid parameter") }
+                if i < 0 { finishPlaylist() } else if playlist.indices.contains(i) { play(i) } else { throw ShimError("invalid parameter") }
+            case "pause":
+                setPaused(value.boolValue ?? false)
+            case "volume":
+                let v = min(max(value.doubleValue ?? 100, 0), 130)
+                engine.setVolume(min(v, 100) / 100)
+                update("volume", .number(v))
+            case "mute":
+                let on = value.boolValue ?? (value.stringValue == "yes")
+                engine.setMuted(on)
+                update("mute", .bool(on))
+            case "speed":
+                let rate = min(max(value.doubleValue ?? 1, 0.25), 4)
+                engine.setRate(rate)
+                update("speed", .number(rate))
+            case "aid":
+                if let id = value.intValue, let index = audioIndex(ofTrack: id) {
+                    Task { await engine.selectAudio(streamIndex: index) }
+                }
+            case "sid":
+                if let id = value.intValue, let sub = subtitle(ofTrack: id) {
+                    engine.selectSubtitle(sub)
+                    update("sid", .number(Double(id)))
+                } else {
+                    engine.selectSubtitle(nil)
+                    update("sid", false)
+                }
+            default:
+                // keep-open, loop-file, loop-playlist, media-controls, ...: kept and read back.
+                props[prop] = value
             }
         }
 
-        func setStopAfter(_ on: Bool) {
-            stopAfter = on
-            Controls.setStopAfter(app, on)
-            if !on { sleepItem = false }
-            publish()
-            tracker.publish(app, true)
+        private func setPaused(_ paused: Bool) {
+            if paused { engine.pause() } else { engine.play() }
+            update("pause", .bool(paused))
         }
 
-        /// Big and endless queues (radio) arrive in windows; fetch what follows.
-        func extendFromPlex() {
-            guard let id = playQueueId, !extending else { return }
-            extending = true
-            let (server, inbox) = (server, inbox)
-            Task {
-                let items = (try? await server.playQueue(id, window: 50).metadata) ?? []
-                inbox.send(.internal(.upcoming(items)))
-            }
+        private func seek(_ amount: Double, relative: Bool) {
+            guard playing else { return }
+            var target = relative ? engine.positionSeconds + amount : amount
+            if let d = engine.durationSeconds, d > 0 { target = min(target, d) }
+            target = max(target, 0)
+            Task { await engine.seek(toSeconds: target) }
         }
 
         // MARK: Tracks
 
-        /// Put Plex's selected streams into the load request: the audio track, the subtitle (an
-        /// embedded stream or a sidecar file) and every sidecar subtitle.
-        func applyPlexStreams(_ server: PlexServer, _ request: inout EngineLoad, _ c: Current) {
-            guard let part = partOf(c.item, c.mediaIndex) else { return }
-            if let audio = Part.audioStreams(part).first(where: \.selected), let index = audio.index {
-                request.audioStreamIndex = index
+        private var audioTracks: [EngineTrack] { tracks.filter { $0.kind == .audio && !$0.isExternal } }
+        private var subtitleTracks: [EngineTrack] { tracks.filter { $0.kind == .subtitle && !$0.isExternal } }
+        private var sidecars: [Hint.Sidecar] { playlist.indices.contains(pos) ? playlist[pos].sidecars : [] }
+
+        /// mpv's track list: audio, then embedded subtitles, then sidecars; ids count per type from 1.
+        private func trackList() -> JSONValue {
+            var list: [JSONValue] = []
+            let audio = props["aid"]?.intValue
+            for (i, t) in audioTracks.enumerated() {
+                list.append(track(t, type: "audio", id: i + 1, selected: audio == i + 1))
             }
-            let subs = Part.subtitleStreams(part)
-            let selectedSub = subs.first(where: \.selected)
-            for s in subs where MediaStream.isExternal(s) {
-                guard let key = s.key, let id = s.id, let url = try? server.url(key) else { continue }
-                request.externalSubtitles.append(
-                    ExternalSubtitle(
-                        url: url, title: MediaStream.shortLabel(s), language: s.languageCode, forced: s.forced,
-                        hearingImpaired: s.hearingImpaired, format: s.codec ?? s.format))
-                let at = request.externalSubtitles.count - 1
-                c.sidecars[at] = id
-                if selectedSub?.id == id { request.subtitle = .external(at) }
+            let sub = props["sid"]?.intValue
+            for (i, t) in subtitleTracks.enumerated() {
+                list.append(track(t, type: "sub", id: i + 1, selected: sub == i + 1))
             }
-            if let selectedSub, !MediaStream.isExternal(selectedSub), let index = selectedSub.index {
-                request.subtitle = .stream(index)
+            let base = subtitleTracks.count
+            for (i, s) in sidecars.enumerated() {
+                let id = base + i + 1
+                list.append([
+                    "type": "sub", "id": .number(Double(id)), "external": true, "external-filename": .string(s.url),
+                    "title": JSONValue(s.title), "lang": JSONValue(s.language), "forced": .bool(s.forced ?? false),
+                    "codec": JSONValue(s.format), "selected": .bool(sub == id),
+                ])
             }
-            c.audio = request.audioStreamIndex
-            c.subtitle = request.subtitle
+            return .array(list)
         }
 
-        /// The full item arrived after the engine opened a stripped-down one: switch to the
-        /// tracks Plex (and the playback preferences) chose. Sidecar files can't be added late.
-        func applyLateStreams(_ c: Current) async {
-            Prefs.applyAuto(app, scope, server, &c.item, c.mediaIndex)
-            var request = EngineLoad(url: c.url)
-            let sidecars = c.sidecars
-            let (audio, subtitle) = (c.audio, c.subtitle)
-            applyPlexStreams(server, &request, c)
-            c.sidecars = sidecars
-            c.applyingUntil = .now + .milliseconds(1500)
-            if let index = request.audioStreamIndex, index != audio { await engine.selectAudio(streamIndex: index) }
-            switch request.subtitle {
-            case .stream, nil:
-                if request.subtitle != subtitle { engine.selectSubtitle(request.subtitle) }
-            case .external:
-                c.subtitle = subtitle
+        private func track(_ t: EngineTrack, type: String, id: Int, selected: Bool) -> JSONValue {
+            [
+                "type": .string(type), "id": .number(Double(id)), "ff-index": .number(Double(t.id)), "external": false,
+                "title": .string(t.title), "lang": JSONValue(t.language), "codec": JSONValue(t.codec),
+                "default": .bool(t.isDefault), "forced": .bool(t.isForced), "selected": .bool(selected),
+                "demux-channel-count": JSONValue(t.channels),
+            ]
+        }
+
+        private func audioIndex(ofTrack id: Int) -> Int? {
+            let list = audioTracks
+            return list.indices.contains(id - 1) ? list[id - 1].id : nil
+        }
+
+        private func subtitle(ofTrack id: Int) -> EngineSubtitle? {
+            let embedded = subtitleTracks
+            if embedded.indices.contains(id - 1) { return .stream(embedded[id - 1].id) }
+            let i = id - 1 - embedded.count
+            return sidecars.indices.contains(i) ? .external(i) : nil
+        }
+
+        private func audioTrackId(_ streamIndex: Int?) -> JSONValue {
+            guard let streamIndex, let i = audioTracks.firstIndex(where: { $0.id == streamIndex }) else { return false }
+            return .number(Double(i + 1))
+        }
+
+        private func subtitleTrackId(_ sub: EngineSubtitle?) -> JSONValue {
+            switch sub {
+            case .stream(let index)?:
+                guard let i = subtitleTracks.firstIndex(where: { $0.id == index }) else { return false }
+                return .number(Double(i + 1))
+            case .external(let i)?:
+                return sidecars.indices.contains(i) ? .number(Double(subtitleTracks.count + i + 1)) : false
+            case nil:
+                return false
             }
         }
 
-        /// Switch a track because the user asked for it, and save the choice.
-        func selectTrack(_ choice: TrackChoice) async {
-            guard let c = cur else { return }
-            switch choice {
-            case .audio(let id):
-                c.audio = id
-                await engine.selectAudio(streamIndex: id)
-            case .subtitle(let sub):
-                c.subtitle = sub
-                engine.selectSubtitle(sub)
-            }
-            if settings.syncStreams && c.transcodeSession == nil { syncStreamChoice(c, choice) }
-        }
-
-        /// Save a track choice made in the player back to Plex so other apps agree.
-        func syncStreamChoice(_ c: Current, _ choice: TrackChoice) {
-            guard let part = partOf(c.item, c.mediaIndex), let partId = part.id else { return }
-            let streamId: Int?
+        /// The screen picked a track.
+        func select(_ choice: TrackChoice) {
+            guard playing else { return }
             switch choice {
             case .audio(let index):
-                streamId = part.stream.first { $0.streamType == StreamType.audio && $0.index == index }?.id
-            case .subtitle(nil):
-                streamId = 0
-            case .subtitle(.stream(let index)):
-                streamId = part.stream.first { $0.streamType == StreamType.subtitle && $0.index == index }?.id
-            case .subtitle(.external(let i)):
-                streamId = c.sidecars[i]
-            }
-            guard let streamId else { return }
-            // Keep the item's own selection in step, for a reload (repeat, retry) of the same entry.
-            let isAudio = if case .audio = choice { true } else { false }
-            let pick =
-                isAudio
-                ? Prefs.Choice(audio: streamId) : Prefs.Choice(subtitle: streamId == 0 ? .off : .track(streamId))
-            select(&c.item, c.mediaIndex, pick)
-            if let i = indexOf(c.uid) { select(&entries[i].item, entries[i].mediaIndex, pick) }
-            Report.reporter().send(
-                server, .streams(partId: partId, audio: isAudio ? streamId : nil, subtitle: isAudio ? nil : streamId))
-        }
-
-        private func select(_ item: inout Metadata, _ mediaIndex: Int, _ choice: Prefs.Choice) {
-            let mi = item.media.indices.contains(mediaIndex) ? mediaIndex : 0
-            guard item.media.indices.contains(mi), !item.media[mi].part.isEmpty else { return }
-            _ = Prefs.applyChoice(&item.media[mi].part[0], choice)
-        }
-
-        // MARK: Answers and commands
-
-        func onInternal(_ msg: Internal) async {
-            switch msg {
-            case .detail(let uid, let full, let timedOut):
-                guard let c = cur, c.uid == uid else { return }
-                if timedOut {
-                    // Playback starts with what the queue entry has; the details follow if they arrive.
-                    if c.detailPending && !c.loadStarted { startLoad(c) }
-                    return
-                }
-                guard c.detailPending else { return }
-                c.detailPending = false
-                if var full {
-                    full.playQueueItemID = c.item.playQueueItemID
-                    // The server's answer carries no Patina server tag; keep the one the entry had.
-                    Metadata.setServerId(&full, serverTag)
-                    if c.durationMs == 0 { c.durationMs = full.duration ?? 0 }
-                    tracker.setPlexChapters(full.chapter)
-                    c.item = full
-                    if c.loadStarted && settings.syncStreams && c.transcodeSession == nil {
-                        if c.loaded {
-                            await applyLateStreams(c)
-                        } else {
-                            c.streamsPending = true
-                        }
-                    }
-                }
-                startLoad(c)
-                publish()
-            case .leaves(let source, let next, let result):
-                var failed: String?
-                switch result {
-                case .success(let items):
-                    do {
-                        try addItems(source, items, next)
-                    } catch {
-                        failed = errorText(error)
-                    }
-                case .failure(let e):
-                    failed = e.message
-                }
-                if let failed { app.error("Could not change the queue: \(failed)") }
-                emitQueue()
-                persistQueue()
-            case .added(let uids, let mc):
-                guard let mc else { return }
-                var known = entries.compactMap(\.item.playQueueItemID)
-                for u in uids {
-                    guard let i = indexOf(u) else { continue }
-                    let rk = entries[i].item.ratingKey
-                    if let found = mc.metadata.first(where: {
-                        $0.ratingKey == rk && $0.playQueueItemID != nil && !known.contains($0.playQueueItemID!)
-                    }), let id = found.playQueueItemID {
-                        entries[i].item.playQueueItemID = id
-                        known.append(id)
-                    }
-                }
-            case .upcoming(let items):
-                extending = false
-                let known = entries.compactMap(\.item.playQueueItemID)
-                guard let last = known.last, let after = items.firstIndex(where: { $0.playQueueItemID == last }) else {
-                    return
-                }
-                let fresh = items[(after + 1)...].filter { m in
-                    m.playQueueItemID.map { !known.contains($0) } ?? false
-                }
-                var later: [(Metadata, Int)] = []
-                for item in fresh {
-                    let mediaIndex = Prefs.mediaIndex(app.paths, scope, item, nil)
-                    later.append((item, mediaIndex))
-                    do {
-                        try insert(item, mediaIndex, nil)
-                    } catch {
-                        log.debug("could not extend queue: \(errorText(error))")
-                    }
-                }
-                saveTracksLater(later)
-                emitQueue()
-            case .loadFailed(let gen, let error):
-                guard let c = cur, c.gen == gen else { return }
-                let (kind, _) = Failure.explainError(error)
-                onEnd(c, completed: false, failed: (errorText(error), kind == .network ? .network : .other))
+                Task { await engine.selectAudio(streamIndex: index) }
+            case .subtitle(let sub):
+                engine.selectSubtitle(sub)
+                update("sid", subtitleTrackId(sub))
             }
         }
 
-        func onControl(_ cmd: Control) async {
-            switch cmd {
-            case .togglePause:
-                engine.isPaused ? engine.play() : engine.pause()
-            case .play:
-                engine.play()
-            case .pause:
-                engine.pause()
-            case .next:
-                // mpv's `playlist-next`: nothing after the last item, unless the queue repeats.
-                guard let i = curIndex else { return }
-                if i + 1 < entries.count {
-                    go(i + 1)
-                } else if Controls.repeat(app) == .all {
-                    go(0)
-                }
-            case .previous:
-                guard let i = curIndex else { return }
-                if i > 0 {
-                    go(i - 1)
-                } else if Controls.repeat(app) == .all {
-                    go(entries.count - 1)
-                }
-            case .stop:
-                quitting = true
-            case .seekRelative(let seconds):
-                await engine.seek(toSeconds: max(0, engine.positionSeconds + seconds))
-            case .seekTo(let seconds):
-                await engine.seek(toSeconds: seconds)
+        private func subAdd(_ url: String, flags: String) throws {
+            guard let i = sidecars.firstIndex(where: { $0.url == url }) else {
+                throw ShimError("unsupported subtitle")
+            }
+            if flags == "select" {
+                engine.selectSubtitle(.external(i))
+                update("sid", .number(Double(subtitleTracks.count + i + 1)))
             }
         }
 
-        func onTune(_ cmd: Controls.Tune) async {
-            do {
-                try await Controls.apply(app, engine, tracker, cmd)
-            } catch {
-                app.error(error)
+        // MARK: The playlist
+
+        private func loadfile(_ url: String, _ mode: String, _ index: Int?, _ optionText: String) throws -> JSONValue {
+            let options = Shim.options(optionText)
+            var entry = Entry(id: nextEntry, url: url)
+            nextEntry += 1
+            entry.title = options["force-media-title"]
+            entry.start = options["start"].flatMap(Double.init)
+            if let hint = options["x-patina-item"] {
+                entry.hint = try? JSONDecoder().decode(Hint.self, from: Data(hint.utf8))
             }
-            // The sleep timer's "end of item" is "stop after this".
-            let atEnd = Controls.sleepAtItemEnd(app)
-            if atEnd && !stopAfter {
-                setStopAfter(true)
-            } else if !atEnd && sleepItem && stopAfter {
-                setStopAfter(false)
+            switch mode {
+            case "insert-at" where index.map({ $0 >= 0 && $0 < playlist.count }) ?? false:
+                let i = index!
+                playlist.insert(entry, at: i)
+                if pos >= i { pos += 1 }
+                update("playlist-pos", .number(Double(pos)))
+            case "replace":
+                playlist = [entry]
+                play(0)
+            default:
+                playlist.append(entry)
+                if mode == "append-play", !playing { play(playlist.count - 1) }
             }
-            sleepItem = atEnd
+            update("playlist-count", .number(Double(playlist.count)))
+            engine.setRemoteQueue(hasPrevious: pos > 0, hasNext: pos >= 0 && pos + 1 < playlist.count)
+            return ["playlist_entry_id": .number(Double(entry.id))]
         }
 
-        func onQueueCommand(_ cmd: QueueCommand) throws {
-            switch cmd {
-            case .add(let item, let next):
-                // Tags are relative to the connected server, which may have changed since the
-                // player started: compare where the item and the player actually are.
-                guard Scope.eq(Prefs.scopeFor(app, item), scope) else {
-                    throw CoreError("A queue plays from one server; “\(Metadata.title(item))” is on another.")
-                }
-                if Metadata.isPlayable(item) {
-                    try addItems(item, [item], next)
-                } else {
-                    // A container's items come from the server; wait for them off the loop.
-                    let (server, inbox) = (server, inbox)
-                    Task {
-                        let result: Result<[Metadata], CoreError>
-                        do {
-                            result = .success(try await leaves(server, item))
-                        } catch {
-                            result = .failure(CoreError(errorText(error)))
-                        }
-                        inbox.send(.internal(.leaves(source: item, next: next, result: result)))
-                    }
-                }
-            case .remove(let uid):
-                guard let i = indexOf(uid) else { return }
-                let e = entries.remove(at: i)
-                if let session = e.transcodeSession {
-                    Report.reporter().send(server, .stopTranscode(session: session))
-                }
-                if let queue = playQueueId, let item = e.item.playQueueItemID {
-                    Report.reporter().send(server, .playQueue(.remove(queue: queue, item: item)))
-                }
-                unshuffled?.removeAll { $0 == uid }
-                if let c = cur, c.uid == uid {
-                    // Like removing mpv's current playlist entry: the next one plays.
-                    cur = nil
-                    finish(c, false)
-                    if i < entries.count {
-                        go(i)
-                    } else {
-                        quitting = true
-                    }
-                }
-            case .move(let uid, let before):
-                guard let from = indexOf(uid) else { return }
-                let to = before.flatMap(indexOf) ?? entries.count
-                moveEntry(from, to)
-                let nowAt = indexOf(uid) ?? 0
-                let after = nowAt > 0 ? entries[nowAt - 1].item.playQueueItemID : nil
-                if let queue = playQueueId, let item = entries[nowAt].item.playQueueItemID {
-                    Report.reporter().send(server, .playQueue(.move(queue: queue, item: item, after: after)))
-                }
-            case .jump(let uid):
-                if let i = indexOf(uid) { go(i) }
-            case .shuffle(let on):
-                shuffle(on)
-            case .stopAfter(let on):
-                setStopAfter(on)
+        private func move(_ from: Int, _ to: Int) throws {
+            guard playlist.indices.contains(from), to >= 0, to <= playlist.count else { throw ShimError("invalid parameter") }
+            let current = playlist.indices.contains(pos) ? playlist[pos].id : nil
+            let entry = playlist.remove(at: from)
+            playlist.insert(entry, at: to > from ? to - 1 : to)
+            if let current, let now = playlist.firstIndex(where: { $0.id == current }) {
+                pos = now
+                update("playlist-pos", .number(Double(pos)))
             }
+            engine.setRemoteQueue(hasPrevious: pos > 0, hasNext: pos >= 0 && pos + 1 < playlist.count)
         }
 
-        /// Queue `items` (what `source` stands for), and mirror them to the Plex queue in the background.
-        func addItems(_ source: Metadata, _ items: [Metadata], _ next: Bool) throws {
-            if items.isEmpty { throw CoreError("nothing playable in “\(Metadata.title(source))”") }
-            let first = next ? curIndex.map { $0 + 1 } : nil
-            var added: [Int] = []
-            var later: [(Metadata, Int)] = []
-            for (n, it) in items.enumerated() {
-                let mediaIndex = Prefs.mediaIndex(app.paths, scope, it, nil)
-                later.append((it, mediaIndex))
-                do {
-                    added.append(try insert(it, mediaIndex, first.map { $0 + n }))
-                } catch {
-                    log.warn("could not queue item: \(errorText(error))")
-                }
-            }
-            saveTracksLater(later)
-            // Keep the Plex queue in step so other apps (and later edits) agree; its answer
-            // tells us the new entries' ids, which arrives as an `added` message.
-            if let id = playQueueId {
-                let uri =
-                    Metadata.kind(source) == "playlist"
-                    ? server.libraryUri("/playlists/\(Metadata.ratingKey(source))/items")
-                    : server.itemUri([Metadata.ratingKey(source)])
-                let (server, inbox, uids) = (server, inbox, added)
-                Task {
-                    let queue = try? await server.addToPlayQueue(id, uri: uri, next: next)
-                    inbox.send(.internal(.added(uids: uids, queue: queue)))
-                }
-            }
-            unshuffled?.append(contentsOf: added)
-            let what = added.count == 1 ? "1 item" : "\(added.count) items"
-            app.toast(next ? "Playing \(what) next" : "Added \(what) to the queue")
-        }
-
-        /// Move entry `from` before entry `to` (or to the end).
-        func moveEntry(_ from: Int, _ to: Int) {
-            if from == to || from + 1 == to { return }
-            let e = entries.remove(at: from)
-            let dest = from < to ? to - 1 : to
-            entries.insert(e, at: min(dest, entries.count))
-        }
-
-        /// Put the entries after the current one into `order`.
-        func reorderUpcoming(_ order: [Int]) {
-            let base = curIndex.map { $0 + 1 } ?? 0
-            for (k, u) in order.enumerated() {
-                guard let i = indexOf(u) else { continue }
-                if i >= base && i != base + k { moveEntry(i, base + k) }
-            }
-        }
-
-        func shuffle(_ on: Bool) {
-            let base = min(curIndex.map { $0 + 1 } ?? 0, entries.count)
-            if on {
-                if unshuffled == nil { unshuffled = entries.map(\.uid) }
-                reorderUpcoming(entries[base...].map(\.uid).shuffled())
-                if let queue = playQueueId { Report.reporter().send(server, .playQueue(.shuffle(queue: queue))) }
-            } else if let order = unshuffled {
-                unshuffled = nil
-                let upcoming = Set(entries[base...].map(\.uid))
-                reorderUpcoming(order.filter(upcoming.contains))
-                if let queue = playQueueId { Report.reporter().send(server, .playQueue(.unshuffle(queue: queue))) }
-            }
-        }
-
-        /// One message of the playback loop.
-        func handle(_ msg: Msg) async {
-            switch msg {
-            case .event(let event, let gen):
-                await onEvent(event, gen)
-            case .control(let cmd):
-                await onControl(cmd)
-                emitQueue()
-            case .queue(let cmd):
-                do {
-                    try onQueueCommand(cmd)
-                } catch {
-                    app.error("Could not change the queue: \(errorText(error))")
-                }
-                tracker.publish(app, true)
-                emitQueue()
-                persistQueue()
-            case .tune(let cmd):
-                await onTune(cmd)
-                tracker.publish(app, true)
-                emitQueue()
-                persistQueue()
-            case .skipMarker:
-                if let m = cur?.activeMarker { await skipMarker(m) }
-            case .selectTrack(let choice):
-                await selectTrack(choice)
-            case .internal(let msg):
-                await onInternal(msg)
-            case .tick:
-                tickQueued = false
-                tick()
-            case .stateTick:
-                stateTickQueued = false
-                tracker.publish(app, false)
-                // A position the 900 ms throttle held back (no time events while paused).
-                if let c = cur, app.nowPlaying()?.positionMs != c.timeMs { publish() }
-            }
-        }
-    }
-
-    static func timelineAt(_ c: Current, _ state: TimelineState, _ timeMs: Int) -> Report.Op? {
-        guard let rk = c.item.ratingKey, let key = c.item.key else { return nil }
-        return .timeline(
-            TimelineUpdate(
-                ratingKey: rk, key: key, state: state, timeMs: timeMs, durationMs: c.durationMs,
-                playQueueItemId: c.item.playQueueItemID, session: c.transcodeSession))
-    }
-
-    /// Send `.tick` (or `.stateTick`) to the loop every `period`, unless one is still waiting
-    /// in its inbox (`setInterval` in TypeScript).
-    static func ticker(_ p: any Active, _ period: Duration, state: Bool) -> Task<Void, Never> {
-        Task { [weak p] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: period)
-                guard let p, !Task.isCancelled, !p.inbox.closed else { return }
-                if state {
-                    if !p.stateTickQueued {
-                        p.stateTickQueued = true
-                        p.inbox.send(.stateTick)
-                    }
-                } else if !p.tickQueued {
-                    p.tickQueued = true
-                    p.inbox.send(.tick)
-                }
-            }
-        }
-    }
-
-    static func run(_ app: AppState, _ req: PlayRequest, _ origin: Scope?) async throws {
-        guard let session = app.session() else { throw CoreError("Not connected to a server.") }
-        let s = state(app)
-        guard let engine = s.engine else { throw CoreError("The player is not ready.") }
-        // An item found on another server of the account plays, and reports, through that server.
-        let server = try await Servers.serverOf(app, req.item)
-        let tagId = Metadata.serverId(req.item)
-        let serverTag = tagId != nil && !Servers.isCurrent(app, tagId) ? tagId : nil
-        // Checkpoints and saved queues are kept per server, so the other server's rating keys never mix with ours.
-        var scope = Scope.of(session)
-        if let serverTag { scope.server = serverTag }
-        let settings = app.settings().player
-        let forced = s.startOffset
-        s.startOffset = nil
-        let queue = try await buildQueue(server, req, settings)
-
-        await replaceActive(app)
-        let p = Run(
-            app: app, server: server, serverTag: serverTag, scope: scope, origin: origin, settings: settings,
-            quality: req.quality.flatMap(Config.quality) ?? Config.playerQuality(settings), engine: engine,
-            kind: queue.kind, live: req.live, playQueueId: queue.id,
-            tracker: Controls.Tracker(Controls.connectionInfoOf(session, server, scope.server)))
-        s.active = p
-        Controls.applySaved(app, engine, p.tracker)
-
-        // Resolve stream URLs up front; items that cannot be played are dropped.
-        var start = 0
-        var startMs = 0
-        var later: [(Metadata, Int)] = []
-        for (i, item) in queue.items.enumerated() {
-            let mediaIndex = Prefs.mediaIndex(app.paths, scope, item, i == queue.start ? req.mediaIndex : nil)
-            if !p.live && transcoded(item, p.quality, false) {
-                if i == queue.start {
-                    // The transcoder starts as soon as the engine opens the stream.
-                    do {
-                        try await Prefs.saveAuto(app.paths, scope, server, item, mediaIndex)
-                    } catch {
-                        log.debug("could not save automatic track choice: \(errorText(error))")
-                    }
-                } else {
-                    later.append((item, mediaIndex))
-                }
-            }
-            if i == queue.start {
-                p.initialStart = (Metadata.ratingKey(item), 0)
-                startMs = 0
-                if req.resume {
-                    // A position asked for, else a local checkpoint newer than what the server knows
-                    // (a connection that dropped before it was told), else the server's.
-                    let asked = forced.flatMap { $0.0 == Metadata.ratingKey(item) ? $0.1 : nil }
-                    let local = Recovery.resumePosition(app.paths, scope, item)
-                    if let chosen = asked ?? local ?? item.viewOffset, chosen > 0 {
-                        p.initialStart = (Metadata.ratingKey(item), chosen)
-                        startMs = chosen
-                        if let own = asked ?? local, item.viewOffset.map({ abs(own - $0) > 2000 }) ?? true {
-                            p.recovered = (Metadata.ratingKey(item), chosen)
-                        }
-                    }
-                }
-                start = p.entries.count
-            }
-            do {
-                try p.insert(item, mediaIndex, nil)
-            } catch {
-                log.warn("skipping queue item: \(errorText(error))")
-            }
-        }
-        if p.entries.isEmpty {
-            if s.active === p { s.active = nil }
-            p.inbox.close()
-            p.ended.close()
-            throw CoreError("nothing in the queue could be played")
-        }
-        p.saveTracksLater(later)
-        p.go(start, startMs: startMs)
-
-        let ticks = ticker(p, .seconds(10), state: false)
-        let stateTicks = ticker(p, .seconds(1), state: true)
-        defer {
-            ticks.cancel()
-            stateTicks.cancel()
-        }
-
-        while !p.quitting, let msg = await p.inbox.recv() {
-            await p.handle(msg)
-        }
-
-        // A queue played to its end is done; anything else can be offered again after a restart.
-        let atEnd = p.finishedQueue || (p.cur.map { $0.reachedEnd && !p.hasNext } ?? false)
-        if atEnd && Controls.repeat(app) == .off {
-            try? Recovery.clearQueue(app.paths, scope)
-        } else {
-            p.persistQueue()
-        }
-        let last = p.cur
-        p.cur = nil
-        if let last { p.finish(last, last.reachedEnd) }
-        for e in p.entries {
-            if let session = e.transcodeSession { Report.reporter().send(server, .stopTranscode(session: session)) }
-        }
-        // No more commands reach this loop.
-        p.inbox.close()
-        if s.active === p {
-            s.active = nil
-            engine.stop()
-            app.setNowPlaying(nil)
-            app.setQueue(nil)
-            Controls.finished(app)
-        }
-        p.refreshAfterReports()
-        p.ended.close()
-    }
-
-    /// Stop the running playback (it is being replaced) and wait for it to wrap up.
-    static func replaceActive(_ app: AppState) async {
-        let s = state(app)
-        guard let old = s.active else { return }
-        s.active = nil
-        old.inbox.send(.control(.stop))
-        _ = await old.ended.recv()
-    }
-
-    // MARK: Offline playback
-
-    /// Play downloaded files with local checkpoints; the outbox reconciles them when connected.
-    public static func playFiles(_ app: AppState, _ files: [Download]) {
-        app.spawn {
-            do {
-                try await runFiles(app, files)
-            } catch {
-                app.error("Playback failed: \(errorText(error))")
-                app.setNowPlaying(nil)
-            }
-        }
-    }
-
-    final class FilesRun: Active {
-        let app: AppState
-        let engine: any PlaybackEngine
-        let files: [Download]
-        let threshold: Double
-        let tracker = Controls.Tracker(Controls.offlineConnection())
-        let inbox = Channel<Msg>()
-        let ended = Channel<Void>()
-        var acceptsQueue: Bool { false }
-        var np: NowPlaying?
-        var gen: Int?
-        var lastUi = ContinuousClock.now
-        var checkpointAt = ContinuousClock.now
-        var quitting = false
-        var tickQueued = false
-        var stateTickQueued = false
-
-        init(app: AppState, engine: any PlaybackEngine, files: [Download], threshold: Double) {
-            self.app = app
-            self.engine = engine
-            self.files = files
-            self.threshold = threshold
-        }
-
-        func save(_ completed: Bool) {
-            guard let n = np, files.indices.contains(n.queuePos) else { return }
-            do {
-                try Offline.record(app.paths, files[n.queuePos], n.positionMs, n.durationMs, completed, threshold)
-            } catch {
-                app.error("Could not save offline progress: \(errorText(error))")
-            }
-        }
-
-        func publish() {
-            lastUi = .now
-            app.setNowPlaying(np)
-        }
-
-        func go(_ pos: Int) {
-            save(false)
-            np = nil
-            gen = nil
-            guard files.indices.contains(pos), let file = files[pos].file else {
-                quitting = true
+        private func remove(_ index: Int) throws {
+            guard playlist.indices.contains(index) else { throw ShimError("invalid parameter") }
+            if index == pos {
+                endCurrent(reason: "stop")
+                playlist.remove(at: index)
+                update("playlist-count", .number(Double(playlist.count)))
+                if index < playlist.count { play(index) } else { finishPlaylist() }
                 return
             }
-            let d = files[pos]
-            let position = Offline.position(app.paths, d)
-            np = NowPlaying(
-                item: d.item, positionMs: position, durationMs: d.item.duration ?? 0, paused: false, transcoding: false,
-                queueLen: files.count, queuePos: pos, uid: 0, ending: false, stopAfter: false, live: false,
-                local: true)
-            tracker.newItem([])
-            tracker.publish(app, true)
-            publish()
-            engine.setRemoteQueue(hasPrevious: pos > 0, hasNext: pos + 1 < files.count)
-            let request = EngineLoad(
-                url: URL(fileURLWithPath: file), startSeconds: Double(position) / 1000,
-                audioOnly: queueKind(d.item) == "audio", nowPlaying: card(nil, d.item))
-            let s = state(app)
-            let (engine, inbox) = (engine, inbox)
-            Task { [weak self] in
-                guard let self, self.np?.queuePos == pos, !self.quitting else { return }
-                s.engineGen += 1
-                let gen = s.engineGen
-                self.gen = gen
+            playlist.remove(at: index)
+            if index < pos {
+                pos -= 1
+                update("playlist-pos", .number(Double(pos)))
+            }
+            update("playlist-count", .number(Double(playlist.count)))
+            engine.setRemoteQueue(hasPrevious: pos > 0, hasNext: pos >= 0 && pos + 1 < playlist.count)
+        }
+
+        /// `k=%len%value,k2=v2`: mpv's option list, `%len%` counting UTF-8 bytes.
+        nonisolated static func options(_ text: String) -> [String: String] {
+            var out: [String: String] = [:]
+            let bytes = Array(text.utf8)
+            var i = 0
+            while i < bytes.count {
+                var keyEnd = i
+                while keyEnd < bytes.count, bytes[keyEnd] != UInt8(ascii: "=") { keyEnd += 1 }
+                let key = String(decoding: bytes[i..<keyEnd], as: UTF8.self)
+                var j = keyEnd + 1
+                var value = ""
+                if j < bytes.count, bytes[j] == UInt8(ascii: "%") {
+                    var lenEnd = j + 1
+                    while lenEnd < bytes.count, bytes[lenEnd] != UInt8(ascii: "%") { lenEnd += 1 }
+                    let len = Int(String(decoding: bytes[(j + 1)..<min(lenEnd, bytes.count)], as: UTF8.self)) ?? 0
+                    let start = min(lenEnd + 1, bytes.count)
+                    let end = min(start + len, bytes.count)
+                    value = String(decoding: bytes[start..<end], as: UTF8.self)
+                    j = end
+                } else {
+                    var end = j
+                    while end < bytes.count, bytes[end] != UInt8(ascii: ",") { end += 1 }
+                    value = String(decoding: bytes[min(j, bytes.count)..<end], as: UTF8.self)
+                    j = end
+                }
+                if !key.isEmpty { out[key] = value }
+                i = j + 1
+            }
+            return out
+        }
+
+        // MARK: Playing
+
+        /// The open entry ended (switched away from, removed, failed or played out).
+        private func endCurrent(reason: String, error: String? = nil) {
+            guard playing else { return }
+            playing = false
+            var e: JSONValue = ["event": "end-file", "reason": .string(reason)]
+            if case .object(var o) = e {
+                if playlist.indices.contains(pos) { o["playlist_entry_id"] = .number(Double(playlist[pos].id)) }
+                if let error { o["file_error"] = .string(error) }
+                e = .object(o)
+            }
+            event(e)
+        }
+
+        private func stopEngine() {
+            loadTask?.cancel()
+            loadTask = nil
+            loadGeneration += 1
+            if playing || pos >= 0 { engine.stop() }
+            playing = false
+        }
+
+        /// Start entry `index`, ending whatever plays.
+        private func play(_ index: Int) {
+            endCurrent(reason: "stop")
+            loadTask?.cancel()
+            loadGeneration += 1
+            let generation = loadGeneration
+            pos = index
+            update("playlist-pos", .number(Double(index)))
+            let entry = playlist[index]
+            playing = true
+            tracks = []
+            chapters = []
+            update("eof-reached", false)
+            update("idle-active", false)
+            update("time-pos", nil)
+            update("duration", nil)
+            update("chapter-list", [])
+            update("chapter", nil)
+            update("aid", false)
+            update("sid", false)
+            event(["event": "start-file", "playlist_entry_id": .number(Double(entry.id))])
+            engine.setRemoteQueue(hasPrevious: index > 0, hasNext: index + 1 < playlist.count)
+            guard let url = Shim.url(entry.url) else {
+                failed("Cannot open \(entry.url)", generation)
+                return
+            }
+            let hint = entry.hint
+            let load = EngineLoad(
+                url: url, startSeconds: entry.start ?? 0, httpHeaders: url.isFileURL ? [:] : headers,
+                externalSubtitles: entry.sidecars.compactMap { s in
+                    URL(string: s.url).map {
+                        ExternalSubtitle(
+                            url: $0, title: s.title ?? "Subtitles", language: s.language, forced: s.forced ?? false,
+                            hearingImpaired: s.hearingImpaired ?? false, format: s.format)
+                    }
+                },
+                audioOnly: hint?.audioOnly ?? false, live: hint?.live ?? false,
+                nowPlaying: NowPlayingCard(
+                    title: hint?.title ?? entry.title ?? "", subtitle: hint?.subtitle,
+                    artwork: hint?.artwork.flatMap(URL.init(string:)),
+                    durationSeconds: hint?.durationMs.map { Double($0) / 1000 }))
+            let engine = engine
+            loadTask = Task { [weak self] in
                 do {
-                    try await engine.load(request)
+                    try await engine.load(load)
                 } catch is CancellationError {
-                    return
                 } catch {
-                    inbox.send(.event(.failed(message: errorText(error), kind: .other), gen: gen))
+                    self?.failed(errorText(error), generation)
                 }
             }
         }
 
-        func handle(_ msg: Msg) async {
-            switch msg {
-            case .event(let ev, let g):
-                guard g == gen, var n = np else { return }
-                switch ev {
-                case .loaded(let duration, _, let chapters):
-                    if let duration, duration > 0 { n.durationMs = Int(duration * 1000) }
-                    tracker.onChapters(chapters)
-                    if tracker.speed != 1 { engine.setRate(tracker.speed) }
-                    np = n
-                    tracker.publish(app, true)
-                    publish()
-                case .time(let seconds):
-                    n.positionMs = Int(seconds * 1000)
-                    np = n
-                    tracker.onTime(n.positionMs)
-                    tracker.publish(app, false)
-                    if ContinuousClock.now - checkpointAt >= .seconds(5) {
-                        save(false)
-                        checkpointAt = .now
-                    }
-                    if ContinuousClock.now - lastUi >= .milliseconds(900) { publish() }
-                case .paused(let paused):
-                    n.paused = paused
-                    np = n
-                    save(false)
-                    checkpointAt = .now
-                    publish()
-                case .diagnostics(let d):
-                    tracker.publish(app, tracker.onDiagnostics(d))
-                case .audioTrack, .subtitleTrack:
-                    break
-                case .ended:
-                    save(true)
-                    np = nil
-                    if Controls.sleepAtItemEnd(app) {
-                        quitting = true
-                    } else {
-                        go(n.queuePos + 1)
-                    }
-                case .failed(let message, _):
-                    app.error("Couldn't play \(Metadata.fullTitle(n.item)): \(message)")
-                    go(n.queuePos + 1)
-                }
-            case .control(let cmd):
-                let pos = np?.queuePos
-                switch cmd {
-                case .togglePause: engine.isPaused ? engine.play() : engine.pause()
-                case .play: engine.play()
-                case .pause: engine.pause()
-                case .next: if let pos, pos + 1 < files.count { go(pos + 1) }
-                case .previous: if let pos, pos > 0 { go(pos - 1) }
-                case .stop: quitting = true
-                case .seekRelative(let s): await engine.seek(toSeconds: max(0, engine.positionSeconds + s))
-                case .seekTo(let s): await engine.seek(toSeconds: s)
-                }
-            case .tune(let cmd):
-                // Playing downloads: the controls apply directly.
-                do {
-                    try await Controls.apply(app, engine, tracker, cmd)
-                } catch {
-                    app.error(error)
-                }
-                tracker.publish(app, true)
-            case .stateTick:
-                stateTickQueued = false
-                tracker.publish(app, false)
-                if let n = np, app.nowPlaying()?.positionMs != n.positionMs { publish() }
-            case .queue, .skipMarker, .selectTrack, .internal, .tick:
-                break
+        nonisolated static func url(_ text: String) -> URL? {
+            if text.hasPrefix("/") { return URL(fileURLWithPath: text) }
+            return URL(string: text)
+        }
+
+        /// The open entry could not be played: tell the core, then move on like mpv.
+        private func failed(_ message: String, _ generation: Int) {
+            guard generation == loadGeneration, playing else { return }
+            log.warn("could not play: \(message)")
+            endCurrent(reason: "error", error: message)
+            advance()
+        }
+
+        /// After an entry ended: the next one, the first again (repeat all), or idle.
+        private func advance() {
+            if pos + 1 < playlist.count {
+                play(pos + 1)
+            } else if props["loop-playlist"]?.stringValue == "inf", !playlist.isEmpty {
+                play(0)
+            } else {
+                finishPlaylist()
             }
         }
-    }
 
-    static func runFiles(_ app: AppState, _ files: [Download]) async throws {
-        let s = state(app)
-        guard let engine = s.engine else { throw CoreError("The player is not ready.") }
-        for d in files where d.file == nil { throw CoreError("Downloaded file is missing") }
-        await replaceActive(app)
-        let p = FilesRun(app: app, engine: engine, files: files, threshold: app.settings().player.watchedThreshold)
-        s.active = p
-        Controls.applySaved(app, engine, p.tracker)
-        p.go(0)
-        let stateTicks = ticker(p, .seconds(1), state: true)
-        defer { stateTicks.cancel() }
-        while !p.quitting, let msg = await p.inbox.recv() {
-            await p.handle(msg)
-        }
-        p.save(false)
-        p.inbox.close()
-        if s.active === p {
-            s.active = nil
+        /// Nothing left to play: idle, as mpv waits for the next file.
+        private func finishPlaylist() {
+            endCurrent(reason: "stop")
+            loadTask?.cancel()
+            loadGeneration += 1
             engine.stop()
-            app.setNowPlaying(nil)
-            Controls.finished(app)
+            pos = -1
+            update("playlist-pos", -1)
+            update("idle-active", true)
+            event(["event": "idle"])
+            engine.setRemoteQueue(hasPrevious: false, hasNext: false)
         }
-        p.ended.close()
-    }
-}
 
-/// `{ item, mediaIndex }` for the concurrent workers (tuples are not `Sendable`).
-nonisolated struct Pair: Sendable {
-    var item: Metadata
-    var mediaIndex: Int
-}
-
-/// An unbounded queue with one reader (the TypeScript `Channel`): `send` never waits, `recv`
-/// waits for a value and returns `nil` once the channel is closed and drained.
-final class Channel<T: Sendable> {
-    private var buffer: [T] = []
-    private var waiter: CheckedContinuation<T?, Never>?
-    private(set) var closed = false
-
-    /// False when the channel is closed.
-    @discardableResult
-    func send(_ value: T) -> Bool {
-        guard !closed else { return false }
-        if let w = waiter {
-            waiter = nil
-            w.resume(returning: value)
-        } else {
-            buffer.append(value)
+        private func ended() {
+            guard playing else { return }
+            if props["loop-file"]?.stringValue == "inf" || props["loop-file"]?.boolValue == true {
+                let engine = engine
+                Task {
+                    await engine.seek(toSeconds: 0)
+                    engine.play()
+                }
+                return
+            }
+            let keepOpen = props["keep-open"]?.stringValue ?? "no"
+            let last = pos + 1 >= playlist.count && props["loop-playlist"]?.stringValue != "inf"
+            if keepOpen == "always" || (keepOpen == "yes" && last) {
+                update("eof-reached", true)
+                update("pause", true)
+                return
+            }
+            endCurrent(reason: "eof")
+            advance()
         }
-        return true
-    }
 
-    func recv() async -> T? {
-        if !buffer.isEmpty { return buffer.removeFirst() }
-        if closed { return nil }
-        return await withCheckedContinuation { waiter = $0 }
-    }
+        // MARK: The engine's events
 
-    func close() {
-        closed = true
-        if let w = waiter {
-            waiter = nil
-            w.resume(returning: nil)
+        private func onEngine(_ e: EngineEvent) {
+            guard conn != nil else { return }
+            switch e {
+            case .loaded(let duration, let tracks, let chapters):
+                guard playing else { return }
+                self.tracks = tracks
+                self.chapters = chapters
+                event(["event": "file-loaded"])
+                update("duration", JSONValue(duration))
+                update(
+                    "chapter-list",
+                    .array(chapters.map { ["title": .string($0.title), "time": .number($0.startSeconds)] }))
+                update("pause", .bool(engine.isPaused))
+                let speed = props["speed"]?.doubleValue ?? 1
+                if speed != 1 { engine.setRate(speed) }
+                event(["event": "playback-restart"])
+            case .time(let seconds):
+                update("time-pos", .number(seconds))
+                let chapter = chapters.lastIndex { $0.startSeconds <= seconds + 0.25 }
+                update("chapter", JSONValue(chapter))
+            case .paused(let paused):
+                update("pause", .bool(paused))
+            case .diagnostics(let d):
+                update("paused-for-cache", .bool(d.buffering))
+                update("demuxer-cache-duration", JSONValue(d.bufferedSeconds))
+                update("hwdec-current", JSONValue(d.decoder))
+                update("frame-drop-count", .number(Double(d.droppedFrames ?? 0)))
+                app?.engineDiagnosticsChanged(d)
+            case .audioTrack(let index):
+                update("aid", audioTrackId(index))
+            case .subtitleTrack(let sub):
+                update("sid", subtitleTrackId(sub))
+            case .ended:
+                ended()
+            case .failed(let message, _):
+                failed(message, loadGeneration)
+            }
         }
     }
 }

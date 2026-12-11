@@ -621,6 +621,12 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
             NONE
         }
 
+        // Let the playback reports reach Plex (the app is moving to the background).
+        "flush_reports" => {
+            let ms = a.or::<u64>("timeoutMs", 10_000)?;
+            to(patina_core::report::flush(app, std::time::Duration::from_millis(ms)).await)
+        }
+
         other => bail!("unknown command {other}"),
     }
 }

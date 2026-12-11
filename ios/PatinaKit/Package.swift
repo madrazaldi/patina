@@ -2,16 +2,14 @@
 
 import PackageDescription
 
-// The iOS app's backend, as a package with no dependencies so it builds and tests
-// on macOS with `swift test` (no simulator needed). The screens and the player are
-// in `ios/PatinaApp`, which depends on this.
-//
-// PlexKit and SeerrKit are ports of `desktop/plex` and `desktop/seerr` (Sendable,
-// nonisolated). PatinaCore is the port of `desktop/core`; like the JavaScript it
-// replaces it runs on one thread, so it defaults to the main actor.
+// The iOS app's backend. It builds and tests on macOS with `swift test` (no simulator
+// needed). The screens and the player are in `ios/PatinaApp`, which depends on this.
 //
 // PatinaFFI is the Rust core (crates/ffi) and its generated Swift bindings; run
-// `ios/build-core.sh` once before building.
+// `ios/build-core.sh` once before building. PatinaCore is the app's side of it: the
+// command wrappers, the types the screens read, and the player shim that runs the core's
+// player commands on the app's engine. It runs on the main actor. PlexKit and SeerrKit
+// hold the Plex and Seerr model types the screens use.
 
 let mainActor: [SwiftSetting] = [
     .defaultIsolation(MainActor.self),
@@ -43,7 +41,7 @@ let package = Package(
         ),
         .target(name: "PlexKit"),
         .target(name: "SeerrKit"),
-        .target(name: "PatinaCore", dependencies: ["PlexKit", "SeerrKit"], swiftSettings: mainActor),
+        .target(name: "PatinaCore", dependencies: ["PlexKit", "SeerrKit", "PatinaFFI"], swiftSettings: mainActor),
         .testTarget(name: "PlexKitTests", dependencies: ["PlexKit"]),
         .testTarget(name: "PatinaFFITests", dependencies: ["PatinaFFI"]),
         .testTarget(name: "SeerrKitTests", dependencies: ["SeerrKit"]),

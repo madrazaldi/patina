@@ -99,7 +99,37 @@ fn artwork_dir() -> PathBuf {
     config::data_dir().join("artwork")
 }
 fn update<R>(f: impl FnOnce(&mut Vec<Download>) -> R) -> Result<R> {
-    storage::update_json(&manifest(), f)
+    storage::update_json(&manifest(), |list: &mut Vec<Download>| {
+        relocate_all(list);
+        f(list)
+    })
+}
+
+/// A stored absolute path, moved under `dir` when it points into an older copy of `dir`:
+/// iOS moves an app's container (and so every folder in it) when the app is updated.
+fn relocate(stored: &str, dir: &Path) -> Option<String> {
+    let base = dir.to_string_lossy();
+    if stored.starts_with(&format!("{base}/")) {
+        return None;
+    }
+    let parent = dir.parent()?.file_name()?.to_string_lossy();
+    let name = dir.file_name()?.to_string_lossy();
+    let anchor = format!("/{parent}/{name}/");
+    let at = stored.find(&anchor)?;
+    Some(format!("{base}/{}", &stored[at + anchor.len()..]))
+}
+
+/// Re-anchor the files of an embedded app's downloads under its current folders.
+fn relocate_all(list: &mut [Download]) {
+    let Some(p) = crate::platform::get() else { return };
+    for d in list.iter_mut() {
+        if let Some(moved) = d.file.as_deref().and_then(|f| relocate(f, &p.downloads_dir)) {
+            d.file = Some(moved);
+        }
+        if let Some(moved) = d.poster.as_deref().and_then(|f| relocate(f, &config::data_dir())) {
+            d.poster = Some(moved);
+        }
+    }
 }
 
 pub fn list(app: &AppState) -> Vec<Download> {
@@ -107,6 +137,7 @@ pub fn list(app: &AppState) -> Vec<Download> {
         tracing::error!("downloads: {e:#}");
         Vec::new()
     });
+    relocate_all(&mut list);
     let progress = app.downloads.progress.lock().unwrap();
     for d in list.iter_mut().filter(|d| d.state == State::Downloading) {
         if let Some(&n) = progress.get(&d.id) {
@@ -569,5 +600,23 @@ mod tests {
         assert!(response_offset(206, Some("bytes 0-499/1000"), 500).is_err());
         assert!(response_offset(206, None, 500).is_err());
         assert!(response_offset(206, Some("bytes 500-1000/1000"), 500).is_err());
+    }
+}
+
+#[cfg(test)]
+mod relocate_tests {
+    use super::relocate;
+    use std::path::Path;
+
+    #[test]
+    fn moves_paths_from_an_older_container() {
+        let dir = Path::new("/var/mobile/Containers/Data/Application/NEW/Documents/Downloads");
+        let old = "/var/mobile/Containers/Data/Application/OLD/Documents/Downloads/Server - abc/Film.mkv";
+        assert_eq!(
+            relocate(old, dir).as_deref(),
+            Some("/var/mobile/Containers/Data/Application/NEW/Documents/Downloads/Server - abc/Film.mkv")
+        );
+        assert_eq!(relocate("/var/mobile/Containers/Data/Application/NEW/Documents/Downloads/x.mkv", dir), None);
+        assert_eq!(relocate("/elsewhere/x.mkv", dir), None);
     }
 }
