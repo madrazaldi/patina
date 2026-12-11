@@ -175,7 +175,6 @@ impl Palette {
                     "server change",
                     Some(IconName::ArrowLeftRight),
                     Rc::new(move |_, cx| {
-                        nav(cx).update(cx, |n, cx| n.reset(cx));
                         let app = core(cx);
                         let id = id.clone();
                         store::act(cx, async move { session::switch_server(&app, &id).await }, None, false);

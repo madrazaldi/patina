@@ -5,6 +5,7 @@
 use crate::prelude::*;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -72,6 +73,11 @@ pub struct Store {
     /// Search every server of the account instead of the connected one.
     pub search_all: bool,
     pub panel: Option<Panel>,
+    /// Bumped on every reconnect so artwork that failed meanwhile is fetched again.
+    pub art_epoch: u64,
+    /// Settings edits not yet written, and whether a write is under way.
+    unsaved: Vec<Edit>,
+    flushing: bool,
     pending: Option<Changes>,
     log: VecDeque<(u64, Changes)>,
 }
@@ -114,11 +120,21 @@ pub fn init(mut events: UnboundedReceiver<CoreEvent>, cx: &mut App) {
         search: SharedString::default(),
         search_all: false,
         panel: None,
+        art_epoch: 0,
+        unsaved: Vec::new(),
+        flushing: false,
         pending: None,
         log: VecDeque::new(),
     });
     cx.set_global(StoreHandle(entity.clone()));
-    entity.update(cx, |s, cx| s.refresh_seerr(cx));
+    entity.update(cx, |s, cx| {
+        s.refresh_seerr(cx);
+        // Signed in before the store existed: its session event came and went.
+        if s.session.is_some() {
+            s.load_saved_queue(cx);
+            s.check_live_tv(cx);
+        }
+    });
     cx.spawn(async move |cx| {
         while let Some(event) = events.next().await {
             entity.update(cx, |s, cx| s.apply(event, cx));
@@ -158,7 +174,12 @@ impl Store {
 
     fn apply(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
-            CoreEvent::Connection(on) => self.connected = on,
+            CoreEvent::Connection(on) => {
+                if on && !self.connected {
+                    self.art_epoch += 1;
+                }
+                self.connected = on;
+            }
             CoreEvent::SettingsChanged => {
                 self.settings = core(cx).settings();
                 self.refresh_seerr(cx);
@@ -335,22 +356,54 @@ impl Store {
         self.save(cx, move |s| f(&mut s.ui));
     }
 
+    /// Queue a settings edit. Edits are written together a moment after the last
+    /// one, one write at a time and in order, so typing or dragging a slider
+    /// does not rewrite `config.toml` per keystroke or let an older write land last.
     fn save(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings) + Send + 'static) {
+        self.unsaved.push(Box::new(f));
+        if !self.flushing {
+            self.flushing = true;
+            self.flush(cx);
+        }
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) {
         let app = core(cx);
         cx.spawn(async move |this, cx| {
-            let result = blocking(move || app.try_update_settings(|s| {
-                f(s);
-                Ok(())
-            }))
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let Ok(edits) = this.update(cx, |s, _| std::mem::take(&mut s.unsaved)) else { return };
+            let result = blocking(move || {
+                app.try_update_settings(|s| {
+                    for edit in edits {
+                        edit(s);
+                    }
+                    Ok(())
+                })
+            })
             .await;
-            if let Err(e) = result {
-                this.update(cx, |s, cx| s.error(format!("Could not save settings: {}", message(&e)), cx)).ok();
-            }
+            this.update(cx, |s, cx| {
+                if let Err(e) = result {
+                    // Show what is really on disk again, not the edit that failed.
+                    s.settings = core(cx).settings();
+                    s.error(format!("Could not save settings: {}", message(&e)), cx);
+                }
+                if s.unsaved.is_empty() {
+                    s.flushing = false;
+                } else {
+                    s.flush(cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
-
 }
+
+/// How long settings edits gather before they are written.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// A settings change waiting to be written.
+type Edit = Box<dyn FnOnce(&mut Settings) + Send>;
 
 /// Toast an error from anywhere.
 pub fn error(cx: &mut App, text: impl Into<String>) {

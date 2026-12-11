@@ -17,6 +17,7 @@ use crate::format;
 use crate::menu::item_menu;
 use crate::nav::{self, Route};
 use crate::store::{self, store};
+use crate::theme::GUTTER;
 use crate::widgets;
 
 /// `n` with thousands separators, like `toLocaleString()`.
@@ -56,8 +57,14 @@ pub struct Playlist {
     data: Load<Option<PlaylistView>>,
     stale: Option<PlaylistView>,
     revision: u64,
+    /// The header and the entries, of which only those in view are built: a
+    /// playlist can hold tens of thousands.
+    list: ListState,
     _subs: Vec<Subscription>,
 }
+
+/// Height of one entry row, fixed so the list can place rows it has not built.
+const ROW_H: f32 = 64.;
 
 impl Playlist {
     pub fn new(id: String, _window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -67,7 +74,8 @@ impl Playlist {
                 this.load(cx);
             }
         })];
-        let mut this = Self { id, data: Load::Loading, stale: None, revision: 0, _subs: subs };
+        let list = ListState::new(0, ListAlignment::Top, px(600.)).with_uniform_item_height(px(ROW_H));
+        let mut this = Self { id, data: Load::Loading, stale: None, revision: 0, list, _subs: subs };
         this.load(cx);
         this
     }
@@ -203,126 +211,184 @@ impl Playlist {
             .into_any_element()
     }
 
-    fn entries(&self, view: &PlaylistView, cx: &mut Context<Self>) -> AnyElement {
+    /// Entry `i` of `view`, drawn as part of one rounded group with the others.
+    fn entry(&self, view: &PlaylistView, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(m) = view.items.get(i) else { return div().into_any_element() };
         let theme = cx.theme().clone();
         let tint = store(cx).read(cx).tint();
         let smart = view.playlist.smart;
         let reorderable = !smart;
-        widgets::rows(cx)
-            .children(view.items.iter().enumerate().map(|(i, m)| {
-                let group: SharedString = format!("entry-{i}").into();
-                let (open, play, next, menu, more) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
-                let title: SharedString = m.full_title().into();
-                let entry_id = m.playlist_item_id.filter(|_| !smart);
-                let id = self.id.clone();
-                // The grip replaces the number on hover. Fade rather than hide: a hover style that
-                // changes layout makes GPUI paint an element it never laid out, and panic.
-                let number = div()
-                    .relative()
-                    .w(px(28.))
+        let last = i + 1 == view.items.len();
+        let group: SharedString = format!("entry-{i}").into();
+        let (open, play, next, menu, more) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
+        let title: SharedString = m.full_title().into();
+        let entry_id = m.playlist_item_id.filter(|_| !smart);
+        let id = self.id.clone();
+        // The grip replaces the number on hover. Fade rather than hide: a hover style that
+        // changes layout makes GPUI paint an element it never laid out, and panic.
+        let number = div()
+            .relative()
+            .w(px(28.))
+            .flex_none()
+            .flex()
+            .justify_end()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(div().when(reorderable, |d| d.group_hover(group.clone(), |s| s.opacity(0.))).child((i + 1).to_string()))
+            .when(reorderable, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .opacity(0.)
+                        .cursor_grab()
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .child(Icon::new(IconName::GripVertical).size_3p5()),
+                )
+            });
+        let row = widgets::list_row(i == 0, cx)
+            .id(("entry", i))
+            .group(group.clone())
+            .h(px(ROW_H))
+            .px_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.muted.opacity(0.5)))
+            .on_click(move |_, _, cx| nav::push(Route::for_item(&open), cx))
+            .when(reorderable, |d| {
+                d.on_drag(Dragged(i), move |_, _, _, cx| cx.new(|_| DragLabel(title.clone())))
+                    .drag_over::<Dragged>(move |s, _, _, _| s.border_t_2().border_color(tint))
+                    .on_drop(cx.listener(move |this, d: &Dragged, _, cx| this.reorder(d.0, i, cx)))
+            })
+            .child(number)
+            .child(
+                div()
                     .flex_none()
-                    .flex()
-                    .justify_end()
-                    .text_sm()
+                    .w(px(32.))
+                    .h(px(48.))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(theme.muted)
+                    .children(art_of(m.poster(), 96., 144., m.server_id()).map(|i| i.size_full().object_fit(ObjectFit::Cover))),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_sm().font_medium().child(m.full_title()))
+                    .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(format::subtitle(m))),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .items_center()
                     .text_color(theme.muted_foreground)
-                    .child(div().when(reorderable, |d| d.group_hover(group.clone(), |s| s.opacity(0.))).child((i + 1).to_string()))
-                    .when(reorderable, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .opacity(0.)
-                                .cursor_grab()
-                                .group_hover(group.clone(), |s| s.opacity(1.))
-                                .child(Icon::new(IconName::GripVertical).size_3p5()),
-                        )
-                    });
-                widgets::list_row(i == 0, cx)
-                    .id(("entry", i))
-                    .group(group.clone())
-                    .px_3()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.muted.opacity(0.5)))
-                    .on_click(move |_, _, cx| nav::push(Route::for_item(&open), cx))
-                    .when(reorderable, |d| {
-                        d.on_drag(Dragged(i), move |_, _, _, cx| cx.new(|_| DragLabel(title.clone())))
-                            .drag_over::<Dragged>(move |s, _, _, _| s.border_t_2().border_color(tint))
-                            .on_drop(cx.listener(move |this, d: &Dragged, _, cx| this.reorder(d.0, i, cx)))
+                    .when_some(m.duration.filter(|d| *d > 0), |d, ms| d.child(div().mr_2().text_xs().child(format::duration(ms))))
+                    .child(widgets::icon_button(("play", i), IconName::Play, "Play").on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        actions::play(&play, cx);
+                    }))
+                    .child(widgets::icon_button(("next", i), IconName::ListStart, "Play next").on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        actions::enqueue(&next, true, cx);
+                    }))
+                    .when_some(entry_id, |d, entry| {
+                        d.child(widgets::icon_button(("remove", i), IconName::X, "Remove from playlist").on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let (app, id) = (core(cx), id.clone());
+                            store::act(cx, async move { undo::remove_from_playlist(&app, &id, entry).await }, None, true);
+                        }))
                     })
-                    .child(number)
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(32.))
-                            .h(px(48.))
-                            .rounded(px(4.))
-                            .overflow_hidden()
-                            .bg(theme.muted)
-                            .children(art_of(m.poster(), 96., 144., m.server_id()).map(|i| i.size_full().object_fit(ObjectFit::Cover))),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().font_medium().child(m.full_title()))
-                            .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(format::subtitle(m))),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap_0p5()
-                            .items_center()
-                            .text_color(theme.muted_foreground)
-                            .when_some(m.duration.filter(|d| *d > 0), |d, ms| d.child(div().mr_2().text_xs().child(format::duration(ms))))
-                            .child(widgets::icon_button(("play", i), IconName::Play, "Play").on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                actions::play(&play, cx);
-                            }))
-                            .child(widgets::icon_button(("next", i), IconName::ListStart, "Play next").on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                actions::enqueue(&next, true, cx);
-                            }))
-                            .when_some(entry_id, |d, entry| {
-                                d.child(widgets::icon_button(("remove", i), IconName::X, "Remove from playlist").on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let (app, id) = (core(cx), id.clone());
-                                    store::act(cx, async move { undo::remove_from_playlist(&app, &id, entry).await }, None, true);
-                                }))
-                            })
-                            .child(widgets::icon_button(("more", i), IconName::Ellipsis, "More").dropdown_menu(move |menu_, window, cx| item_menu(menu_, &more, window, cx))),
-                    )
-                    .context_menu(move |menu_, window, cx| item_menu(menu_, &menu, window, cx))
-            }))
+                    .child(widgets::icon_button(("more", i), IconName::Ellipsis, "More").dropdown_menu(move |menu_, window, cx| item_menu(menu_, &more, window, cx))),
+            )
+            .context_menu(move |menu_, window, cx| item_menu(menu_, &menu, window, cx));
+        // The rounded box `widgets::rows` draws around a whole list, row by row.
+        let radius = px(12.);
+        div()
+            .px(GUTTER)
+            .when(last, |d| d.pb(px(64.)))
+            .child(
+                div()
+                    .bg(theme.colors.group_box.opacity(0.6))
+                    .border_x_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .when(i == 0, |d| d.border_t_1().rounded_tl(radius).rounded_tr(radius))
+                    .when(last, |d| d.border_b_1().rounded_bl(radius).rounded_br(radius))
+                    .child(row),
+            )
             .into_any_element()
     }
 }
 
 impl Render for Playlist {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
         let retry = |cx: &mut Context<Self>| Button::new("retry").outline().small().mt_3().label("Try again").on_click(cx.listener(|this, _, _, cx| this.load(cx)));
         let view = match (&self.data, &self.stale) {
-            (Load::Ready(Some(v)), _) => v.clone(),
-            (Load::Ready(None), _) => return widgets::page("playlist").child(widgets::empty("Playlist not found", None, cx)),
-            (_, Some(v)) => v.clone(),
-            (Load::Failed(e), None) => return widgets::page("playlist").child(widgets::failed(e.clone(), cx).child(retry(cx))),
-            (Load::Loading, None) => return widgets::page("playlist").child(widgets::loading()),
+            (Load::Ready(Some(v)), _) => v,
+            (Load::Ready(None), _) => return widgets::page("playlist").child(widgets::empty("Playlist not found", None, cx)).into_any_element(),
+            (_, Some(v)) => v,
+            (Load::Failed(e), None) => return widgets::page("playlist").child(widgets::failed(e.clone(), cx).child(retry(cx))).into_any_element(),
+            (Load::Loading, None) => return widgets::page("playlist").child(widgets::loading()).into_any_element(),
         };
-        let header = self.header(&view, cx);
-        let mut page = widgets::page("playlist");
-        if let Load::Failed(e) = &self.data {
-            page = page.child(h_flex().mb_4().gap_3().items_center().text_sm().text_color(theme.danger).child(format!("Could not refresh: {e}")).child(retry(cx)));
+        // Item 0 is the header (with the refresh error and the empty state); entries follow.
+        let count = view.items.len() + 1;
+        let listed = self.list.item_count();
+        if listed != count {
+            if listed == 0 {
+                self.list.reset_with_uniform_height(count, px(ROW_H));
+            } else {
+                // Keep the header and the scroll position; only the entries change.
+                self.list.splice(1..listed, count - 1);
+            }
         }
-        page = page.child(header);
-        if view.items.is_empty() {
-            page.child(widgets::empty("This playlist is empty", None, cx))
-        } else {
-            let rows = self.entries(&view, cx);
-            page.child(rows)
+        let me = cx.entity().downgrade();
+        let failed = matches!(&self.data, Load::Failed(_));
+        div()
+            .id("playlist")
+            .size_full()
+            .child(
+                list(self.list.clone(), move |ix, _, cx| {
+                    me.update(cx, |this, cx| {
+                        let Some(view) = this.current() else { return div().into_any_element() };
+                        if ix > 0 {
+                            return this.entry(view, ix - 1, cx);
+                        }
+                        let theme = cx.theme().clone();
+                        let retry = Button::new("retry").outline().small().mt_3().label("Try again").on_click(cx.listener(|this, _, _, cx| this.load(cx)));
+                        let header = this.header(view, cx);
+                        v_flex()
+                            .pt(px(28.))
+                            .px(GUTTER)
+                            .when(failed, |d| {
+                                let e = match &this.data {
+                                    Load::Failed(e) => e.clone(),
+                                    _ => String::new(),
+                                };
+                                d.child(h_flex().mb_4().gap_3().items_center().text_sm().text_color(theme.danger).child(format!("Could not refresh: {e}")).child(retry))
+                            })
+                            .child(header)
+                            .when(view.items.is_empty(), |d| d.pb(px(64.)).child(widgets::empty("This playlist is empty", None, cx)))
+                            .into_any_element()
+                    })
+                    .unwrap_or_else(|_| div().into_any_element())
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
+impl Playlist {
+    /// The playlist as shown: the loaded one, else the last one that loaded.
+    fn current(&self) -> Option<&PlaylistView> {
+        match (&self.data, &self.stale) {
+            (Load::Ready(Some(v)), _) => Some(v),
+            (_, v) => v.as_ref(),
         }
     }
 }

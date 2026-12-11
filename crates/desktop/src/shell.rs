@@ -276,7 +276,6 @@ impl Main {
                             if current {
                                 return;
                             }
-                            nav(cx).update(cx, |n, cx| n.reset(cx));
                             let app = core(cx);
                             let id = id.clone();
                             crate::store::act(cx, async move { session::switch_server(&app, &id).await }, None, false);

@@ -125,7 +125,7 @@ fn pct(d: &Download) -> i64 {
 /// A storage budget typed in GB: none when empty or not positive.
 fn parse_budget(text: &str) -> Option<u64> {
     let gb: f64 = text.trim().parse().ok()?;
-    (gb > 0.).then(|| (gb * GIB).round() as u64)
+    (gb.is_finite() && gb > 0. && gb * GIB < u64::MAX as f64).then(|| (gb * GIB).round() as u64)
 }
 
 fn budget_text(budget: Option<u64>) -> String {
@@ -694,6 +694,9 @@ mod tests {
         assert_eq!(parse_budget(""), None);
         assert_eq!(parse_budget("0"), None);
         assert_eq!(parse_budget("x"), None);
+        assert_eq!(parse_budget("inf"), None);
+        assert_eq!(parse_budget("NaN"), None);
+        assert_eq!(parse_budget("-3"), None);
         assert_eq!(parse_budget("2"), Some(2 * 1024 * 1024 * 1024));
         assert_eq!(budget_text(Some(1610612736)), "1.5");
         assert_eq!(budget_text(None), "");
