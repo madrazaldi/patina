@@ -60,6 +60,8 @@ const REVISION_DELAY: Duration = Duration::from_millis(200);
 // ---- messages from background tasks --------------------------------------
 
 pub enum Msg {
+    /// Text to copy with an OSC 52 escape, written by the UI loop between frames.
+    Osc52(String),
     Listing {
         id: u64,
         generation: u64,
@@ -232,6 +234,8 @@ pub struct App {
     detail_due: Option<(String, Instant)>,
     detail_inflight: HashSet<String>,
     revision_due: Option<Instant>,
+    /// Items the server named as changed since the last revision; `None` means anything may have.
+    changed: Option<HashSet<String>>,
 
     pub modal: Option<Modal>,
     pub search: Option<SearchState>,
@@ -314,6 +318,7 @@ impl App {
             detail_due: None,
             detail_inflight: HashSet::new(),
             revision_due: None,
+            changed: None,
             modal: None,
             search: None,
             xs: Default::default(),
@@ -536,6 +541,11 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Core(ev) => self.on_core(ev),
+            Msg::Osc52(text) => {
+                if let Err(e) = playback::copy_osc52(&text) {
+                    self.error(format!("Could not copy: {e}"));
+                }
+            }
             Msg::Pin(result) => {
                 self.login.requesting = false;
                 match result {
@@ -793,8 +803,26 @@ impl App {
                     }
                 }
             }
-            CoreEvent::Changes(_) => {}
+            CoreEvent::Changes(c) => {
+                // Remember which items changed, so the next revision keeps the other details.
+                if c.all || c.items.is_empty() || self.revision_due.is_some() && self.changed.is_none() {
+                    self.changed = None;
+                    self.revision_due.get_or_insert_with(|| Instant::now() + REVISION_DELAY);
+                } else {
+                    let first = self.revision_due.is_none();
+                    let set = self.changed.get_or_insert_with(HashSet::new);
+                    if first {
+                        set.clear();
+                    }
+                    set.extend(c.items);
+                    self.revision_due.get_or_insert_with(|| Instant::now() + REVISION_DELAY);
+                }
+            }
             CoreEvent::Revision(_) => {
+                if self.revision_due.is_none() {
+                    // A revision with no Changes before it: anything may have changed.
+                    self.changed = None;
+                }
                 self.revision_due.get_or_insert_with(|| Instant::now() + REVISION_DELAY);
             }
             CoreEvent::Toast(t) if t.error => self.error(t.text),
@@ -826,8 +854,16 @@ impl App {
             return;
         }
         let keep = self.selected().and_then(|i| i.rating_key.clone());
-        self.details.clear();
-        self.detail_inflight.clear();
+        match self.changed.take() {
+            Some(items) => {
+                self.details.retain(|k, _| !items.contains(k));
+                self.detail_inflight.retain(|k| !items.contains(k));
+            }
+            None => {
+                self.details.clear();
+                self.detail_inflight.clear();
+            }
+        }
         for idx in 1..self.columns.len() {
             self.load(idx);
         }

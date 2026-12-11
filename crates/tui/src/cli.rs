@@ -136,7 +136,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<PrefsAction>,
         /// A show's rating key; without it the profile's own rules.
-        #[arg(long, global = true)]
+        #[arg(long, global = true, value_name = "SHOW_RATING_KEY")]
         show: Option<String>,
         #[command(flatten)]
         out: Output,
@@ -397,6 +397,40 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
+/// Like [`prompt_line`], but nothing typed is echoed: for tokens and PINs.
+fn prompt_secret(prompt: &str) -> Result<String> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return prompt_line(prompt);
+    }
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    enable_raw_mode()?;
+    let mut line = String::new();
+    let result = loop {
+        match read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Err(anyhow!("cancelled")),
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => line.push(c),
+                KeyCode::Backspace => {
+                    line.pop();
+                }
+                KeyCode::Esc => break Err(anyhow!("cancelled")),
+                _ => {}
+            },
+            Ok(Event::Paste(text)) => line.push_str(text.trim_end_matches(['\r', '\n'])),
+            Ok(_) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+    disable_raw_mode()?;
+    eprintln!();
+    result.map(|()| line.trim().to_string())
+}
+
 fn print_servers(servers: &[ServerView], current: Option<&str>) {
     for (i, s) in servers.iter().enumerate() {
         let mark = if Some(s.id.as_str()) == current { "*" } else { " " };
@@ -439,6 +473,18 @@ pub async fn run(command: Command) -> Result<()> {
             println!("{}", config::config_dir().join("config.toml").display());
             return Ok(());
         }
+        // The download list is local, so it works offline and before sign-in.
+        Command::Downloads { action: None, out } => {
+            let list = downloads::list();
+            if out.json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            }
+            for d in list.iter().filter(|_| !out.json) {
+                let state = format!("{:?}", d.state).to_lowercase();
+                println!("{state:<12} {:>9}  {}  [{}]", format::bytes(d.size), Item::from(d.item.clone()).full_title(), d.server_name);
+            }
+            return Ok(());
+        }
         Command::Logout => {
             session::sign_out(&core);
             println!("Signed out.");
@@ -447,7 +493,7 @@ pub async fn run(command: Command) -> Result<()> {
         Command::Login { url: Some(url), token } => {
             let token = match token {
                 Some(t) => t,
-                None => prompt_line("X-Plex-Token: ")?,
+                None => prompt_secret("X-Plex-Token: ")?,
             };
             session::sign_in_manual(&core, &url, &token).await?;
             connected(&core);
@@ -534,7 +580,7 @@ pub async fn run(command: Command) -> Result<()> {
                 .ok_or_else(|| anyhow!("no Home user named {user:?}"))?;
             let pin = match pin {
                 Some(p) => Some(p),
-                None if target.protected => Some(prompt_line(&format!("PIN for {}: ", target.name()))?),
+                None if target.protected => Some(prompt_secret(&format!("PIN for {}: ", target.name()))?),
                 None => None,
             };
             let uuid = target.uuid.clone().ok_or_else(|| anyhow!("{} has no id", target.name()))?;
@@ -673,16 +719,6 @@ pub async fn run(command: Command) -> Result<()> {
                 println!("✓ scanning {}", s.title());
             }
         }
-        Command::Downloads { action: None, out } => {
-            let list = downloads::list();
-            if out.json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
-            }
-            for d in list.iter().filter(|_| !out.json) {
-                let state = format!("{:?}", d.state).to_lowercase();
-                println!("{state:<12} {:>9}  {}  [{}]", format::bytes(d.size), Item::from(d.item.clone()).full_title(), d.server_name);
-            }
-        }
         Command::Downloads { action: Some(DownloadsAction::Policy { action, out }), .. } => policy(&core, action, out).await?,
         Command::Prefs { action, show, out } => prefs_command(&core, action, show, out).await?,
         Command::Url { rating_key } => {
@@ -690,7 +726,7 @@ pub async fn run(command: Command) -> Result<()> {
             let part = Item::from(item).primary_part().and_then(|p| p.key.clone()).ok_or_else(|| anyhow!("no media"))?;
             println!("{}", server.part_url(&part, false)?);
         }
-        Command::Login { .. } | Command::Logout | Command::ConfigPath => unreachable!(),
+        Command::Login { .. } | Command::Logout | Command::ConfigPath | Command::Downloads { action: None, .. } => unreachable!(),
     }
     Ok(())
 }
@@ -753,8 +789,10 @@ async fn policy(core: &AppState, action: Option<PolicyAction>, out: Output) -> R
         }
         Some(PolicyAction::Set { rating_key, keep, keep_watched }) => {
             let p = smart::set_policy(core, &rating_key, keep, !keep_watched).await?;
-            println!("✓ Keeping the next {} unwatched of {} downloaded", p.keep, p.title);
-            report(&smart::reconcile(core).await?);
+            if !out.json {
+                println!("✓ Keeping the next {} unwatched of {} downloaded", p.keep, p.title);
+            }
+            report(&smart::reconcile(core).await?, out)?;
         }
         Some(PolicyAction::Pause { policy }) => enable(core, &policy, false)?,
         Some(PolicyAction::Resume { policy }) => enable(core, &policy, true)?,
@@ -766,13 +804,19 @@ async fn policy(core: &AppState, action: Option<PolicyAction>, out: Output) -> R
         Some(PolicyAction::Budget { limit }) => {
             let bytes = match limit.trim().to_lowercase().as_str() {
                 "off" | "none" | "0" => None,
-                gb => Some((gb.trim_end_matches("gb").trim().parse::<f64>().map_err(|_| anyhow!("not a size in GB: {limit}"))? * GIB) as u64),
+                gb => {
+                    let n = gb.trim_end_matches("gb").trim().parse::<f64>().map_err(|_| anyhow!("not a size in GB: {limit}"))?;
+                    if !n.is_finite() || n <= 0.0 || n * GIB >= u64::MAX as f64 {
+                        bail!("not a size in GB: {limit}");
+                    }
+                    Some((n * GIB) as u64)
+                }
             };
             smart::set_budget(core, bytes)?;
             println!("✓ Storage budget: {}", bytes.map_or("no limit".to_string(), gigabytes));
         }
         Some(PolicyAction::Run { wait }) => {
-            report(&smart::reconcile(core).await?);
+            report(&smart::reconcile(core).await?, out)?;
             if wait {
                 wait_for_downloads().await;
             }
@@ -781,12 +825,17 @@ async fn policy(core: &AppState, action: Option<PolicyAction>, out: Output) -> R
     Ok(())
 }
 
-fn report(r: &smart::Report) {
+fn report(r: &smart::Report, out: Output) -> Result<()> {
+    if out.json {
+        println!("{}", serde_json::to_string_pretty(r)?);
+        return Ok(());
+    }
     let left_out = if r.over_budget > 0 { format!(", {} left out (storage budget)", r.over_budget) } else { String::new() };
     println!("  {} queued, {} removed{left_out}", r.added, r.removed);
     for e in &r.errors {
         eprintln!("error: {e}");
     }
+    Ok(())
 }
 
 /// Stay while downloads are queued or running.
@@ -966,7 +1015,17 @@ async fn play_until_stopped(cx: &mut Cx) -> Result<()> {
     let mut current: Option<String> = None;
     let mut last_pos = 0;
     loop {
-        match cx.rx.recv().await {
+        let event = tokio::select! {
+            e = cx.rx.recv() => e,
+            _ = tokio::signal::ctrl_c() => {
+                // Stop mpv too, or it keeps playing after the command exits.
+                player::shutdown();
+                println!();
+                println!("  stopped at {}", format::clock_ms(last_pos));
+                return Ok(());
+            }
+        };
+        match event {
             Some(CoreEvent::PlaybackFailure(Some(f))) => {
                 if let Some(detail) = &f.detail {
                     eprintln!("  mpv: {detail}");
