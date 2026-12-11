@@ -77,7 +77,8 @@ pub struct PlayerSettings {
     pub watched_threshold: f64,
     /// Autoplay following episodes.
     pub continuous: bool,
-    /// Show what's playing in the OS media controls (Now Playing, MPRIS, SMTC).
+    /// Let mpv show what's playing in the OS media controls (Now Playing, MPRIS, SMTC) and
+    /// answer media keys. Off sets mpv's `media-controls=no`.
     pub media_controls: bool,
     /// Show what's playing as Discord Rich Presence.
     pub discord: bool,

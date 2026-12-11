@@ -740,7 +740,7 @@ impl Settings {
                 ),
                 cx,
             ))
-            .child(row(false, "System media controls", Some("Show what's playing in the OS media controls and respond to media keys.".into()), None, Some(switch("media_controls", p.media_controls, |p, v| p.media_controls = v)), cx))
+            .child(row(false, "System media controls", Some("Let mpv show what's playing in the OS media controls (Now Playing, MPRIS) and answer media keys and headphone buttons.".into()), None, Some(switch("media_controls", p.media_controls, |p, v| p.media_controls = v)), cx))
             .child(row(false, "Discord Rich Presence", Some("Show what you're watching or listening to on your Discord profile.".into()), None, Some(switch("discord", p.discord, |p, v| p.discord = v)), cx))
             .when(p.discord, |c| {
                 c.child(row(

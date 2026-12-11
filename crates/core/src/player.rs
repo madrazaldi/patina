@@ -37,8 +37,35 @@ static COMMANDS: Mutex<Option<mpsc::UnboundedSender<Cmd>>> = Mutex::new(None);
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 /// Playbacks being driven right now, so quitting can wait for their last reports.
 static RUNS: AtomicUsize = AtomicUsize::new(0);
-/// A position to start the next playback's first item from (retry, resuming a saved queue).
-static START_OFFSET: Mutex<Option<(String, i64)>> = Mutex::new(None);
+/// Bumped by every play request; a launch that is no longer the newest gives up instead of
+/// starting a second mpv or clearing the newer playback's state.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Serializes starting mpv, so two quick play requests can never both start one.
+static SPAWNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn next_generation() -> u64 {
+    GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn is_current(generation: u64) -> bool {
+    GENERATION.load(Ordering::SeqCst) == generation
+}
+
+/// The launch was superseded by a newer play request; not an error to show.
+#[derive(Debug)]
+struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a newer playback started")
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+fn superseded(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Superseded>().is_some()
+}
 
 /// Commands for the playback loop, which owns the queue and the player's state.
 enum Cmd {
@@ -90,11 +117,24 @@ pub struct PlayRequest {
     pub live: bool,
     /// Quality preset id or label for this playback; the settings' otherwise.
     pub quality: Option<String>,
+    /// Start the first item here (ms) instead of the position the server remembers
+    /// (trying again after a failure, resuming a saved queue).
+    pub start_offset_ms: Option<i64>,
 }
 
 impl Default for PlayRequest {
     fn default() -> Self {
-        Self { item: Metadata::default(), selection: Vec::new(), resume: true, shuffle: false, media_index: None, radio: false, live: false, quality: None }
+        Self {
+            item: Metadata::default(),
+            selection: Vec::new(),
+            resume: true,
+            shuffle: false,
+            media_index: None,
+            radio: false,
+            live: false,
+            quality: None,
+            start_offset_ms: None,
+        }
     }
 }
 
@@ -131,11 +171,17 @@ pub enum QueueCommand {
 
 pub fn play(app: AppState, req: PlayRequest) {
     failure::clear(&app);
+    let generation = next_generation();
     // The account and server this playback belongs to, for a failure reported after a switch.
     let origin = app.session().as_ref().map(Scope::of);
     app.clone().spawn(async move {
         let retry = req.clone();
-        if let Err(e) = run(app.clone(), req, origin.clone()).await {
+        if let Err(e) = run(app.clone(), req, origin.clone(), generation).await {
+            if superseded(&e) || !is_current(generation) {
+                // A newer request owns the player and its state now.
+                tracing::debug!("playback launch abandoned: {e:#}");
+                return;
+            }
             tracing::error!("playback failed: {e:#}");
             app.set_now_playing(None);
             app.set_queue(None);
@@ -162,10 +208,8 @@ pub fn play(app: AppState, req: PlayRequest) {
 }
 
 /// Play, starting the first item at `offset_ms` instead of the position the server remembers.
-pub fn play_from(app: AppState, req: PlayRequest, offset_ms: i64) {
-    if offset_ms > 0 {
-        *START_OFFSET.lock().unwrap() = Some((req.item.rating_key().to_string(), offset_ms));
-    }
+pub fn play_from(app: AppState, mut req: PlayRequest, offset_ms: i64) {
+    req.start_offset_ms = (offset_ms > 0).then_some(offset_ms);
     play(app, req);
 }
 
@@ -522,7 +566,15 @@ enum Internal {
     Upcoming { items: Vec<Metadata> },
 }
 
-async fn spawn_mpv(settings: &PlayerSettings, headers: Vec<(String, String)>) -> Result<(Arc<Mpv>, mpsc::UnboundedReceiver<Event>)> {
+async fn spawn_mpv(
+    settings: &PlayerSettings,
+    headers: Vec<(String, String)>,
+    generation: u64,
+) -> Result<(Arc<Mpv>, mpsc::UnboundedReceiver<Event>)> {
+    let _spawning = SPAWNING.lock().await;
+    if !is_current(generation) {
+        return Err(Superseded.into());
+    }
     let previous = ACTIVE.lock().unwrap().take();
     if let Some(old) = previous {
         let _ = old.quit().await;
@@ -535,6 +587,16 @@ async fn spawn_mpv(settings: &PlayerSettings, headers: Vec<(String, String)>) ->
     })
     .await
     .context("starting mpv (set its path in Settings → Player if it is not on PATH)")?;
+    if !is_current(generation) {
+        // A newer request arrived while this mpv started: it is not wanted.
+        let _ = mpv.quit().await;
+        return Err(Superseded.into());
+    }
+    if !settings.media_controls {
+        // mpv publishes Now Playing and answers media keys itself unless told not to
+        // (older mpv lacks the property).
+        let _ = mpv.set_property("media-controls", "no").await;
+    }
     *ACTIVE.lock().unwrap() = Some(mpv.clone());
     Ok((mpv, events))
 }
@@ -550,7 +612,7 @@ fn release(mpv: &Arc<Mpv>) -> bool {
     }
 }
 
-async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>) -> Result<()> {
+async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation: u64) -> Result<()> {
     let _run = RunGuard::new();
     let session = app.session().ok_or_else(|| anyhow!("Not connected to a server."))?;
     // An item found on another server of the account plays, and reports, through that server.
@@ -562,8 +624,11 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>) -> Result<(
         scope.server = id.clone();
     }
     let settings = app.settings().player;
-    let forced = START_OFFSET.lock().unwrap().take();
+    let forced = req.start_offset_ms.filter(|ms| *ms > 0).map(|ms| (req.item.rating_key().to_string(), ms));
     let queue = build_queue(&server, &req, &settings).await?;
+    if !is_current(generation) {
+        return Err(Superseded.into());
+    }
 
     let info = server.client_info().clone();
     let (mpv, mut events) = spawn_mpv(
@@ -573,6 +638,7 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>) -> Result<(
             ("X-Plex-Client-Identifier".into(), info.identifier.clone()),
             ("X-Plex-Product".into(), info.product.clone()),
         ],
+        generation,
     )
     .await?;
     let (tx, mut commands) = mpsc::unbounded_channel();
@@ -590,11 +656,6 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>) -> Result<(
         let _ = mpv.bind_message(settings.skip_key.trim(), "patina-skip").await;
     }
     let keep_open = mpv.get_property("keep-open").await.unwrap_or(json!("no"));
-    if settings.media_controls {
-        // Patina publishes Now Playing itself; mpv's own entry would compete (older mpv lacks the property).
-        let _ = mpv.set_property("media-controls", "no").await;
-    }
-
     let (internal_tx, mut internal) = mpsc::unbounded_channel();
     let mut p = Player {
         app: app.clone(),
@@ -1596,17 +1657,24 @@ async fn sync_stream_choice(server: &PlexServer, mpv: &Mpv, c: &Current, prop: &
 
 /// Play downloaded files with local checkpoints; the outbox reconciles them when connected.
 pub fn play_files(app: AppState, files: Vec<crate::downloads::Download>) {
+    failure::clear(&app);
+    let generation = next_generation();
     app.clone().spawn(async move {
-        if let Err(e) = run_files(app.clone(), files).await {
+        if let Err(e) = run_files(app.clone(), files, generation).await {
+            if superseded(&e) || !is_current(generation) {
+                tracing::debug!("offline playback launch abandoned: {e:#}");
+                return;
+            }
             app.error(format!("Playback failed: {e:#}"));
             app.set_now_playing(None);
         }
     });
 }
 
-async fn run_files(app: AppState, files: Vec<crate::downloads::Download>) -> Result<()> {
+async fn run_files(app: AppState, files: Vec<crate::downloads::Download>, generation: u64) -> Result<()> {
+    let _run = RunGuard::new();
     let settings = app.settings().player;
-    let (mpv, mut events) = spawn_mpv(&settings, Vec::new()).await?;
+    let (mpv, mut events) = spawn_mpv(&settings, Vec::new(), generation).await?;
     *COMMANDS.lock().unwrap() = None;
     for (i, name) in ["playlist-pos", "time-pos", "pause", "duration", "idle-active"].iter().enumerate() {
         mpv.observe_property(i as u64 + 1, name).await?;
