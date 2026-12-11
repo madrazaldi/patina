@@ -124,6 +124,7 @@ pub fn art_of(source: Option<&str>, w: f32, h: f32, server: Option<&str>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::prelude::v1::test;
 
     #[test]
     fn sizes_are_doubled_then_capped() {
