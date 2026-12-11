@@ -8,11 +8,12 @@
 //! (a reader never sees a half-written file), and the folder is kept under a
 //! size budget as well as an age limit.
 
+use crate::state::AppState;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt;
@@ -32,7 +33,6 @@ const PRUNE_EVERY_BYTES: u64 = 32 * 1024 * 1024;
 /// A hit older than this has its timestamp refreshed, so use keeps entries alive.
 const TOUCH_AFTER: Duration = Duration::from_secs(60 * 60);
 
-static SERVER: RwLock<Option<PlexServer>> = RwLock::new(None);
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default()
 });
@@ -48,14 +48,9 @@ static PRUNING: AtomicBool = AtomicBool::new(false);
 
 type Fetched = Arc<(Vec<u8>, String)>;
 
-/// The server images are fetched through; `None` when signed out.
-pub fn set_server(server: Option<PlexServer>) {
-    *SERVER.write().unwrap() = server;
-}
-
 /// Saved artwork of a download and its content type; works offline.
-pub fn download_poster(id: &str) -> Option<(Vec<u8>, &'static str)> {
-    let path = crate::downloads::poster(id)?;
+pub fn download_poster(app: &AppState, id: &str) -> Option<(Vec<u8>, &'static str)> {
+    let path = crate::downloads::poster(app, id)?;
     let bytes = std::fs::read(&path).ok()?;
     let ctype = sniff_bytes(&bytes);
     Some((bytes, ctype))
@@ -69,16 +64,16 @@ fn cache_path(server: Option<&PlexServer>, source: &str, w: u32, h: u32) -> Path
 
 /// A resized image as a file on disk, for things outside the front end
 /// (OS media controls, downloads).
-pub async fn cached_file(source: &str, w: u32, h: u32) -> Option<PathBuf> {
-    fetch(source, w, h).await?;
-    let server = SERVER.read().unwrap().clone();
+pub async fn cached_file(app: &AppState, source: &str, w: u32, h: u32) -> Option<PathBuf> {
+    let server = app.server().ok();
+    fetch_on(server.clone(), source, w, h).await?;
     Some(cache_path(server.as_ref(), source, w, h))
 }
 
-/// A server path or absolute URL resized to fit `w`×`h`, with its content type.
-pub async fn fetch(source: &str, w: u32, h: u32) -> Option<(Vec<u8>, String)> {
-    let server = SERVER.read().unwrap().clone();
-    fetch_on(server, source, w, h).await
+/// A server path or absolute URL resized to fit `w`×`h` by the session's server, with its
+/// content type.
+pub async fn fetch(app: &AppState, source: &str, w: u32, h: u32) -> Option<(Vec<u8>, String)> {
+    fetch_on(app.server().ok(), source, w, h).await
 }
 
 /// Like [`fetch`], resized by `server` (another server of the account, say), through the same
@@ -125,7 +120,7 @@ fn touch_if_stale(path: &Path) {
     let old = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > TOUCH_AFTER));
     if old {
         let path = path.to_path_buf();
-        crate::runtime().spawn_blocking(move || {
+        tokio::runtime::Handle::current().spawn_blocking(move || {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
                 let _ = f.set_modified(SystemTime::now());
             }
@@ -138,7 +133,7 @@ async fn download(server: Option<&PlexServer>, source: &str, w: u32, h: u32) -> 
     let is_absolute = source.starts_with("http://") || source.starts_with("https://");
     let (bytes, ctype) = match (server, is_absolute) {
         (Some(server), false) => server.image(source, w, h).await.ok().map(|(b, c)| (b, c.unwrap_or_default())),
-        (Some(server), true) if source.contains("plex.tv") || source.contains("plex.direct") => {
+        (Some(server), true) if is_plex_artwork(source) => {
             // Let the server resize external Plex artwork too, falling back to a direct fetch.
             match server.image(source, w, h).await {
                 Ok((b, c)) => Some((b, c.unwrap_or_default())),
@@ -153,6 +148,15 @@ async fn download(server: Option<&PlexServer>, source: &str, w: u32, h: u32) -> 
     }
     let ctype = if ctype.starts_with("image/") { ctype } else { "image/jpeg".to_string() };
     Some((bytes, ctype))
+}
+
+/// Whether an absolute image URL is Plex's own artwork (plex.tv or a server's plex.direct
+/// name), judged by its host rather than anywhere in the URL.
+fn is_plex_artwork(source: &str) -> bool {
+    let Ok(url) = url::Url::parse(source) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "plex.tv" || host.ends_with(".plex.tv") || host.ends_with(".plex.direct")
 }
 
 async fn direct(url: &str) -> Option<(Vec<u8>, String)> {
@@ -188,7 +192,7 @@ fn note_written(bytes: u64) {
         return;
     }
     WRITTEN.store(0, Ordering::Relaxed);
-    crate::runtime().spawn_blocking(|| {
+    tokio::runtime::Handle::current().spawn_blocking(|| {
         // Cleared even if the prune panics, so pruning never stops for good.
         struct Done;
         impl Drop for Done {
@@ -317,7 +321,7 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
         let forget = Forget { flights: self.clone(), key: key.clone() };
         let task = make();
         // The lock is held across the spawn, so the task cannot remove its entry before it exists.
-        let handle = crate::runtime().spawn(async move {
+        let handle = tokio::runtime::Handle::current().spawn(async move {
             let _forget = forget;
             task.await
         });
@@ -348,6 +352,16 @@ impl<V> Drop for Forget<V> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plex_artwork_is_judged_by_host() {
+        assert!(is_plex_artwork("https://metadata-static.plex.tv/a/b.jpg"));
+        assert!(is_plex_artwork("https://plex.tv/x.png"));
+        assert!(is_plex_artwork("https://1-2-3-4.abc.plex.direct:32400/photo"));
+        assert!(!is_plex_artwork("https://example.com/plex.tv.jpg"));
+        assert!(!is_plex_artwork("https://notplex.tv/x.png"));
+        assert!(!is_plex_artwork("https://plex.direct.example.com/x.png"));
+    }
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -520,32 +534,30 @@ mod tests {
     async fn fetch_shares_requests_bounds_concurrency_and_caches() {
         let (url, requests, peak) = slow_image_server(Duration::from_millis(150)).await;
         let client = patina_plex::ClientInfo::new("test", "Patina", "test");
-        set_server(Some(PlexServer::new(client, &url, "token").unwrap()));
+        let server = Some(PlexServer::new(client, &url, "token").unwrap());
         let run = uuid::Uuid::new_v4().simple().to_string();
 
         // Thirty simultaneous requests for one image make one request.
         let same = format!("/library/metadata/1/thumb/{run}");
-        let results = futures::future::join_all((0..30).map(|_| fetch(&same, 300, 450))).await;
+        let results = futures::future::join_all((0..30).map(|_| fetch_on(server.clone(), &same, 300, 450))).await;
         assert!(results.iter().all(|r| r.as_ref().is_some_and(|(b, c)| b.len() == 8 && c == "image/png")));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         // And it is cached, so asking again makes none.
-        assert!(fetch(&same, 300, 450).await.is_some());
+        assert!(fetch_on(server.clone(), &same, 300, 450).await.is_some());
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert!(cached_file(&same, 300, 450).await.is_some_and(|p| p.is_file()));
+        assert!(cache_path(server.as_ref(), &same, 300, 450).is_file());
 
         // A grid's worth of different images never has more than MAX_FETCHES in flight.
         let many: Vec<String> = (0..4 * MAX_FETCHES).map(|i| format!("/library/metadata/{}/thumb/{run}", 100 + i)).collect();
-        let results = futures::future::join_all(many.iter().map(|s| fetch(s, 300, 450))).await;
+        let results = futures::future::join_all(many.iter().map(|s| fetch_on(server.clone(), s, 300, 450))).await;
         assert!(results.iter().all(Option::is_some));
         assert_eq!(requests.load(Ordering::SeqCst), 1 + many.len());
         assert!(peak.load(Ordering::SeqCst) <= MAX_FETCHES, "peak {}", peak.load(Ordering::SeqCst));
         assert!(peak.load(Ordering::SeqCst) > 1, "fetches should still overlap");
 
-        let server = SERVER.read().unwrap().clone();
         for s in many.iter().chain([&same]) {
             let _ = std::fs::remove_file(cache_path(server.as_ref(), s, 300, 450));
         }
-        set_server(None);
     }
 
     #[tokio::test]

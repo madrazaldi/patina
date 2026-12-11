@@ -144,7 +144,7 @@ impl App {
             self.info("Nothing is playing");
             return;
         }
-        player::control(cmd);
+        player::control(&self.core, cmd);
     }
 
     pub(super) fn download_selected(&mut self) {

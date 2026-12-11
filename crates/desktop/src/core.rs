@@ -10,6 +10,19 @@ use patina_core::{AppState, CoreEvent, EventSink};
 /// The core's state, shared by every view.
 pub struct Core(pub AppState);
 
+/// The tokio runtime the core runs on, for work started where no [`App`] is at hand.
+static RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+/// Remember the core's runtime (once, at start-up).
+pub fn set_runtime(handle: tokio::runtime::Handle) {
+    let _ = RUNTIME.set(handle);
+}
+
+/// The core's runtime.
+pub fn runtime() -> &'static tokio::runtime::Handle {
+    RUNTIME.get().expect("the core's runtime is set at start-up")
+}
+
 impl Global for Core {}
 
 /// The core's state.
@@ -35,7 +48,7 @@ impl EventSink for GuiSink {
 
 /// Run `fut` on the core's tokio runtime; the returned future can be awaited from a GPUI task.
 pub fn bg<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static) -> impl Future<Output = T> {
-    let handle = patina_core::runtime().spawn(fut);
+    let handle = runtime().spawn(fut);
     async move {
         match handle.await {
             Ok(v) => v,

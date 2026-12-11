@@ -60,11 +60,11 @@ impl Asset for Artwork {
 
 async fn fetch(app: &AppState, key: &ArtKey) -> Option<Vec<u8>> {
     if let Some(id) = &key.download {
-        return images::download_poster(id).map(|(bytes, _)| bytes);
+        return images::download_poster(app, id).map(|(bytes, _)| bytes);
     }
     let found = match key.server.as_deref() {
         Some(on) if !servers::is_current(app, Some(on)) => servers::image(app, on, &key.source, key.w, key.h).await,
-        _ => images::fetch(&key.source, key.w, key.h).await,
+        _ => images::fetch(app, &key.source, key.w, key.h).await,
     };
     found.map(|(bytes, _)| bytes)
 }

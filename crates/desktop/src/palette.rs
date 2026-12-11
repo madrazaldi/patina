@@ -121,7 +121,7 @@ impl Palette {
         }
 
         if let Some(np) = &s.now_playing {
-            let control = |c: Control| -> Run { Rc::new(move |_, _| player::control(c)) };
+            let control = |c: Control| -> Run { Rc::new(move |_, cx| player::control(&crate::core::core(cx), c)) };
             let (label, icon) = if np.paused { ("Play", IconName::Play) } else { ("Pause", IconName::Pause) };
             cmd("pause".into(), label.into(), "Playback", "resume toggle", Some(icon), control(Control::TogglePause));
             if np.queue_pos + 1 < np.queue_len {

@@ -3,7 +3,7 @@
 //! browsed, played and reported against that server (never the current one).
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -15,14 +15,18 @@ use crate::state::AppState;
 const REUSE: Duration = Duration::from_secs(15 * 60);
 
 type Key = (String, String);
-static CONNECTIONS: LazyLock<Mutex<HashMap<Key, (Instant, PlexServer)>>> = LazyLock::new(Default::default);
-/// One connection attempt per server at a time; later callers wait for it and reuse it.
-static CONNECTING: LazyLock<Mutex<HashMap<Key, std::sync::Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+/// This module's share of [`AppState`]: connections to the account's other servers.
+#[derive(Default)]
+pub(crate) struct Service {
+    connections: Mutex<HashMap<Key, (Instant, PlexServer)>>,
+    /// One connection attempt per server at a time; later callers wait for it and reuse it.
+    connecting: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+}
 
 /// Forget every connection (sign-out, another user): they hold the previous user's tokens.
-pub fn clear() {
-    CONNECTIONS.lock().unwrap().clear();
-    CONNECTING.lock().unwrap().clear();
+pub fn clear(app: &AppState) {
+    app.servers.connections.lock().unwrap().clear();
+    app.servers.connecting.lock().unwrap().clear();
 }
 
 /// Whether `id` names the session's own server (or nothing at all).
@@ -44,11 +48,11 @@ pub async fn server_for(app: &AppState, id: Option<&str>) -> Result<PlexServer> 
     let session = app.session().ok_or_else(|| anyhow!("Not connected to a server."))?;
     let account = crate::offline::account(&session);
     let key = (account, id.to_string());
-    let reuse = |key: &Key| CONNECTIONS.lock().unwrap().get(key).filter(|(at, _)| at.elapsed() < REUSE).map(|(_, s)| s.clone());
+    let reuse = |key: &Key| app.servers.connections.lock().unwrap().get(key).filter(|(at, _)| at.elapsed() < REUSE).map(|(_, s)| s.clone());
     if let Some(server) = reuse(&key) {
         return Ok(server);
     }
-    let gate = CONNECTING.lock().unwrap().entry(key.clone()).or_default().clone();
+    let gate = app.servers.connecting.lock().unwrap().entry(key.clone()).or_default().clone();
     let _connecting = gate.lock().await;
     // Connected while this call waited for another one.
     if let Some(server) = reuse(&key) {
@@ -57,7 +61,7 @@ pub async fn server_for(app: &AppState, id: Option<&str>) -> Result<PlexServer> 
     let tv = session.tv.clone().ok_or_else(|| anyhow!("Other servers need a plex.tv sign-in."))?;
     let resource = session.servers.iter().find(|r| r.id() == id).cloned().ok_or_else(|| anyhow!("That server is no longer on this account."))?;
     let server = connect_resource(&tv, &resource).await.with_context(|| format!("connecting to {}", resource.name()))?;
-    CONNECTIONS.lock().unwrap().insert(key, (Instant::now(), server.clone()));
+    app.servers.connections.lock().unwrap().insert(key, (Instant::now(), server.clone()));
     Ok(server)
 }
 
@@ -69,7 +73,7 @@ pub async fn server_of(app: &AppState, item: &Metadata) -> Result<PlexServer> {
 /// Forget a connection that stopped working so the next use connects again.
 pub fn forget(app: &AppState, id: &str) {
     if let Some(session) = app.session() {
-        CONNECTIONS.lock().unwrap().remove(&(crate::offline::account(&session), id.to_string()));
+        app.servers.connections.lock().unwrap().remove(&(crate::offline::account(&session), id.to_string()));
     }
 }
 

@@ -1,17 +1,10 @@
-// Port of desktop/core/config.ts.
-// Persistent settings, stored as JSON in `config.json` in the config dir.
-//
-// The keys are those of the desktop's `config.toml` (the serde field names, snake_case), so
-// the document has the same shape; the Swift properties are their camelCase. Tokens
-// (`auth.token`, `server.manual_token`, `seerr.api_key`) live in the `SecretStore` (the
-// Keychain) and never in the file. Keys this version does not know, in known sections or
-// as sections of their own, survive a rewrite, as on the desktop. There is one process, so
-// there is no lock; the file is still re-read before each change, which is cheap.
+// The settings as the core keeps them (crates/core/src/config.rs): the `settings` command
+// returns the player and appearance sections with their snake_case keys, read here by
+// `init(json:)`; `set_player_settings` and `set_ui_settings` take the changed keys. The core
+// stores them in config.toml and the tokens in the Keychain (`CoreHost.secret`).
 
 import Foundation
 import PlexKit
-
-nonisolated private let log = logger("config")
 
 public nonisolated enum Config {
     public nonisolated static let PRODUCT = "Patina"
@@ -343,129 +336,6 @@ extension Config {
     /// `playerQuality(p)`.
     public nonisolated static func playerQuality(_ p: PlayerSettings) -> Quality {
         p.qualityPreset
-    }
-
-    // MARK: Reading and writing
-
-    /// The settings keys whose values are secrets: (section, key), stored as "section.key".
-    nonisolated static let SECRETS: [(String, String)] = [("auth", "token"), ("server", "manual_token"), ("seerr", "api_key")]
-
-    public nonisolated static func configFile(_ paths: Paths) -> URL {
-        paths.config.appendingPathComponent("config.json")
-    }
-
-    /// Parse `config.json` text into settings (secrets aside). Throws if unreadable.
-    public nonisolated static func parseSettings(_ text: String) throws -> Settings {
-        let doc = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? JSONValue.object([:]) : try JSONValue.parse(text)
-        return try Settings(json: doc)
-    }
-
-    private nonisolated struct Loaded {
-        var settings: Settings
-        var clientIdSaved: Bool
-    }
-
-    /// The file and the secrets, or `nil` when the file is missing or unreadable.
-    private nonisolated static func read(_ env: AppEnvironment) -> Loaded? {
-        let path = configFile(env.paths)
-        guard let bytes = try? Data(contentsOf: path) else { return nil }
-        let doc: JSONValue
-        do {
-            doc = try JSONValue.parse(bytes)
-        } catch {
-            log.warn("ignoring unreadable \(path.path): \(decodeText(error))")
-            return nil
-        }
-        do {
-            var settings = try Settings(json: doc)
-            withSecrets(&settings, env.secrets)
-            return Loaded(settings: settings, clientIdSaved: doc["client_id"] != nil)
-        } catch {
-            log.warn("ignoring unreadable \(path.path): \(errorText(error))")
-            return nil
-        }
-    }
-
-    private nonisolated static func withSecrets(_ s: inout Settings, _ secrets: any SecretStore) {
-        s.auth.token = secrets.get("auth.token")
-        s.server.manualToken = secrets.get("server.manual_token")
-        s.seerr.apiKey = secrets.get("seerr.api_key") ?? ""
-    }
-
-    public nonisolated static func loadSettings(_ env: AppEnvironment) -> Settings {
-        let exists = FileManager.default.fileExists(atPath: configFile(env.paths).path)
-        let loaded = read(env)
-        let settings = loaded?.settings ?? Settings()
-        // Persist so the generated client id stays stable. Saving fresh defaults also clears
-        // tokens a previous install left in the Keychain (it outlives the app's files).
-        if loaded.map({ !$0.clientIdSaved }) ?? !exists {
-            do {
-                try saveSettings(env, settings)
-            } catch {
-                log.error("could not save settings: \(errorText(error))")
-            }
-        }
-        return settings
-    }
-
-    /// The file as saved now, keeping this client id if the file has none. `current` when it
-    /// can't be read.
-    public nonisolated static func reloadSettings(_ env: AppEnvironment, _ current: Settings) -> Settings {
-        guard var loaded = read(env) else { return current }
-        if !loaded.clientIdSaved { loaded.settings.clientId = current.clientId }
-        return loaded.settings
-    }
-
-    /// The settings as a JSON document without the secrets, merged over `existing` so
-    /// unknown keys and sections survive.
-    public nonisolated static func settingsToJson(_ s: Settings, _ existing: JSONValue? = nil) -> JSONValue {
-        guard case .object(var doc) = s.json else { return s.json }
-        let old = existing?.objectValue ?? [:]
-        for (name, value) in doc {
-            guard case .object(var section) = value else { continue }
-            for (section2, key) in SECRETS where section2 == name { section.removeValue(forKey: key) }
-            // `None` fields are absent from the file.
-            if name == "auth" || name == "server" { section = section.filter { !$0.value.isNull } }
-            // Keep keys this version does not know inside known sections.
-            if case .object(let before)? = old[name] {
-                let known = s.json[name]?.objectValue ?? [:]
-                for (k, v) in before where known[k] == nil && section[k] == nil { section[k] = v }
-            }
-            doc[name] = .object(section)
-        }
-        for (k, v) in old where doc[k] == nil { doc[k] = v }
-        return .object(doc)
-    }
-
-    /// Save the secrets to the secret store and the rest to `config.json`.
-    public nonisolated static func saveSettings(_ env: AppEnvironment, _ s: Settings) throws {
-        let secrets: [(String, String?)] = [
-            ("auth.token", s.auth.token), ("server.manual_token", s.server.manualToken),
-            ("seerr.api_key", s.seerr.apiKey.isEmpty ? nil : s.seerr.apiKey),
-        ]
-        for (key, value) in secrets where env.secrets.get(key) != value { try env.secrets.set(key, value) }
-        let path = configFile(env.paths)
-        let existing = (try? Data(contentsOf: path)).flatMap { try? JSONValue.parse($0) }
-        try Storage.write(path, try Storage.pretty(settingsToJson(s, existing)))
-    }
-
-    /// The read-modify-write transaction of a settings change: the file is re-read first.
-    public nonisolated static func updateSettings(_ env: AppEnvironment, _ current: Settings, _ f: (inout Settings) throws -> Void)
-        throws -> Settings
-    {
-        // Never overwrite an existing unreadable file with defaults.
-        var latest: Settings
-        if FileManager.default.fileExists(atPath: configFile(env.paths).path) {
-            guard let loaded = read(env) else {
-                throw CoreError("Settings could not be read; the existing file was preserved.")
-            }
-            latest = loaded.settings
-        } else {
-            latest = current
-        }
-        try f(&latest)
-        try saveSettings(env, latest)
-        return latest
     }
 
     /// Apply only the fields a front end changed, preserving the others. Throws (leaving

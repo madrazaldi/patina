@@ -1,10 +1,6 @@
-// Port of desktop/core/ops/views.ts.
 // Saved library views: named queries (type, sort, filters) of one library, kept per account
-// and server in the settings under `ui.saved_views`, in the shape the desktop app writes.
-//
-// The entries are stored as the JSON the desktop app writes (`web/src/lib/types.ts`,
-// `SavedView`). Fields this code doesn't know are kept as they are when an entry is
-// rewritten, and entries that don't parse are left alone.
+// and server in the settings under `ui.saved_views` (crates/core/src/ops/views.rs). Fields
+// this code doesn't know are kept as they are when an entry is rewritten.
 
 import Foundation
 import PlexKit
@@ -64,47 +60,6 @@ extension Ops {
         private nonisolated static let KNOWN: Set<String> = [
             "id", "name", "scope", "library", "mediaType", "sort", "desc", "unwatched", "toggles", "picked", "tui",
         ]
-
-        /// A new view of `library` for `scope`, with a fresh id.
-        public nonisolated static func newSavedView(_ scope: String, _ library: String, _ name: String) -> SavedView {
-            var v = SavedView()
-            v.id = UUID().uuidString.lowercased()
-            v.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            v.scope = scope
-            v.library = library
-            v.sort = "titleSort"
-            return v
-        }
-
-        /// The scope views are saved under: the same `accountId:serverId` the desktop app uses.
-        public nonisolated static func scopeOf(accountId: String, serverId: String) -> String {
-            "\(accountId):\(serverId)"
-        }
-
-        /// The current account and server's scope; `nil` when not connected.
-        public static func scope(_ app: AppState) -> String? {
-            app.session().map { scopeOf(accountId: Offline.account($0), serverId: $0.serverId) }
-        }
-
-        /// The views of `library` on the connected server, in the order saved.
-        public static func list(_ app: AppState, _ library: String) -> [SavedView] {
-            guard let sc = scope(app) else { return [] }
-            return matching(app.settings().ui.savedViews, sc, library)
-        }
-
-        /// Save `view`. A view of the same library and name (in the same scope) is replaced.
-        public static func save(_ app: AppState, _ view: SavedView) throws {
-            if view.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                throw CoreError("A saved view needs a name.")
-            }
-            let value = toJson(view)
-            try app.tryUpdateSettings { s in upsert(&s.ui.savedViews, view, value) }
-        }
-
-        /// Delete the view with this id.
-        public static func remove(_ app: AppState, _ id: String) throws {
-            try app.tryUpdateSettings { s in forget(&s.ui.savedViews, id) }
-        }
 
         /// `serde_json::to_value(&view)`: the known fields, `tui` only when present, then the extras.
         public nonisolated static func toJson(_ view: SavedView) -> JSONValue {
@@ -179,32 +134,19 @@ extension Ops {
             guard let view = fromJson(v), !view.id.isEmpty else { return nil }
             return view
         }
+    }
+}
 
-        public nonisolated static func matching(_ stored: [JSONValue], _ scope: String, _ library: String) -> [SavedView] {
-            stored.compactMap(parse).filter { $0.scope == scope && $0.library == library }
+extension Ops.Views.SavedView: Codable {
+    /// The JSON the desktop app writes, extra fields kept.
+    public nonisolated init(from decoder: any Decoder) throws {
+        guard let view = Ops.Views.parse(try JSONValue(from: decoder)) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not a saved view"))
         }
+        self = view
+    }
 
-        public nonisolated static func upsert(_ stored: inout [JSONValue], _ view: SavedView, _ value: JSONValue) {
-            let at = stored.firstIndex { v in
-                guard let old = parse(v) else { return false }
-                return old.scope == view.scope && old.library == view.library
-                    && Pick.asciiLower(old.name) == Pick.asciiLower(view.name)
-            }
-            guard let at else {
-                stored.append(value)
-                return
-            }
-            // Keep the id so anything pointing at the view still does.
-            var value = value
-            if case .object(var o) = value, let id = stored[at]["id"] {
-                o["id"] = id
-                value = .object(o)
-            }
-            stored[at] = value
-        }
-
-        public nonisolated static func forget(_ stored: inout [JSONValue], _ id: String) {
-            stored.removeAll { $0.objectValue != nil && $0["id"] == .string(id) }
-        }
+    public nonisolated func encode(to encoder: any Encoder) throws {
+        try Ops.Views.toJson(self).encode(to: encoder)
     }
 }

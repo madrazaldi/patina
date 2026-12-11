@@ -2,17 +2,18 @@
 
 Guidance for the iOS app (iPhone and iPad). Read the root `AGENTS.md` first; this adds what differs.
 
-The iOS app is a third port of the backend, in Swift, with a SwiftUI front end and an in-app player built on [AetherEngine](https://github.com/superuser404notfound/AetherEngine) (FFmpeg demux over AVPlayer and VideoToolbox) instead of mpv. It has the desktop app's features. It does not share files with the desktop app or the TUI (iOS apps are sandboxed), but it writes the same formats.
+The iOS app runs the same Rust core as the desktop app and the TUI (`crates/core`, through `crates/ffi`), with a SwiftUI front end and an in-app player built on [AetherEngine](https://github.com/superuser404notfound/AetherEngine) (FFmpeg demux over AVPlayer and VideoToolbox) instead of mpv. It has the desktop app's features. It does not share files with the desktop app or the TUI (iOS apps are sandboxed), but it writes the same formats.
 
 ## Layout
 
 | Part | Role |
 |---|---|
 | `ios/Patina.xcodeproj` | The app target: entry point, assets, Info.plist (`ios/Patina-Info.plist` is merged into the generated one). Its `Patina/` folder is a synchronized group, so new files need no project edits. |
-| `ios/PatinaKit` | Swift package with the backend and no dependencies; builds and tests on macOS. |
-| `PatinaKit/Sources/PlexKit` | Port of `desktop/plex`. `Sendable`, nonisolated. |
-| `PatinaKit/Sources/SeerrKit` | Port of `desktop/seerr`. `Sendable`, nonisolated. |
-| `PatinaKit/Sources/PatinaCore` | Port of `desktop/core` (and the command handlers of `desktop/commands`). Defaults to `@MainActor`, like the single-threaded JavaScript it ports; plain value types are marked `nonisolated`. |
+| `ios/PatinaKit` | Swift package with the app's side of the core; builds and tests on macOS. Run `ios/build-core.sh` first: it builds the Rust core as `Frameworks/PatinaCoreFFI.xcframework` and generates the Swift bindings. |
+| `PatinaKit/Sources/PatinaFFI` | The generated bindings to `crates/ffi`. |
+| `PatinaKit/Sources/PlexKit` | The Plex model types the screens read (`Sendable`, nonisolated), plus a Swift Plex client the core no longer needs. |
+| `PatinaKit/Sources/SeerrKit` | The Seerr types the screens read, plus a Swift Seerr client. |
+| `PatinaKit/Sources/PatinaCore` | The app's side of the core: `Bridge.swift` (`AppState`: starts the core, runs commands, delivers events, keeps secrets in the Keychain), `Commands/` (one typed wrapper per core command in `crates/ffi/src/commands.rs`), the types the screens read (decoded from the core's JSON), and `Player.swift`, which runs the core's mpv-style player commands on the app's `PlaybackEngine`. Defaults to `@MainActor`; plain value types are marked `nonisolated`. |
 | `ios/PatinaApp` | Swift package with the iOS-only code, depending on PatinaKit, AetherEngine and [swift-libass](https://github.com/mihai8804858/swift-libass). |
 | `PatinaApp/Sources/PatinaPlayer` | The `PlaybackEngine` (`PatinaCore/Playback/PlaybackEngine.swift`) over AetherEngine, plus the player surface, subtitles, gestures, Picture in Picture and Now Playing. ASS and SSA tracks are drawn by libass (`ASSRenderer`, `ASSSubtitles`) from the raw event lines, header and fonts AetherEngine hands over under `preserveASSMarkup`; other text formats by `SubtitleOverlay`. |
 | `PatinaApp/Sources/PatinaUI` | Every screen. `RootView` is what the app shows. |
@@ -22,6 +23,7 @@ The iOS app is a third port of the backend, in Swift, with a SwiftUI front end a
 ```bash
 cd ios/PatinaKit
 swift build --target PlexKit                 # the backend builds on macOS
+../build-core.sh                             # the Rust core, once and after Rust changes
 swift test                                   # PlexKitTests, SeerrKitTests, PatinaCoreTests (no simulator needed)
 swift test --filter PlexKitTests             # one target
 
@@ -29,7 +31,7 @@ swift test --filter PlexKitTests             # one target
 cd ios && xcodebuild -project Patina.xcodeproj -scheme Patina -destination 'generic/platform=iOS Simulator' build -quiet
 ```
 
-Run the app against the mock server (`tools/mock_pms.py`, and `tools/mock_seerr.py` for Requests), as the root `AGENTS.md` describes: the simulator reaches it at `http://127.0.0.1:32499`. Sign in with "Connect to a server" (URL and token `x`). The Swift tests don't use the scripts; they use in-process ports of them (`Tests/PatinaCoreTests/Support/MockPMS.swift`, `MockSeerr.swift`).
+Run the app against the mock server (`tools/mock_pms.py`, and `tools/mock_seerr.py` for Requests), as the root `AGENTS.md` describes: the simulator reaches it at `http://127.0.0.1:32499`. Sign in with "Connect to a server" (URL and token `x`).
 
 Debug builds read these launch environment variables (`SIMCTL_CHILD_<name>` with `xcrun simctl launch`):
 
@@ -37,19 +39,13 @@ Debug builds read these launch environment variables (`SIMCTL_CHILD_<name>` with
 - `PATINA_ROUTE=/item/<ratingKey>` (any route, as on the desktop) opens a page on start.
 - `PATINA_PLAY=<ratingKey>` starts playing an item on start.
 
-## Porting rules
+## How the app uses the core
 
-- **The TypeScript sources were removed** (the Electrobun app's `desktop/` and `web/`; see git history before its removal). The Rust crates (`crates/plex`, `crates/core`, `crates/core/src/seerr`, `crates/desktop` for the screens) behave the same, so check them when the Swift and Rust disagree.
-- **Keep the TypeScript names and behaviour.** Every Swift file starts with `// Port of desktop/<path>.ts.` (`web/src/<path>` for the screens), or says what it is when it has no twin. Modules, types and functions keep their names in Swift casing (`downloads.enqueue(app, ratingKey)` becomes `Downloads.enqueue(app, ratingKey:)`). Comments explain why, as in the TypeScript, and stay as sparse.
-- **Plex JSON round-trips.** Models are `Codable`. They decode leniently through the `de` helpers (`optString`, `optI64`, `optF64`, `boolean`, `oneOrMany`, the TypeScript names) and encode with Plex's own field names, so a stored model (in `downloads.json`, the saved queue) reads back as it was received.
-- **Tests are ports of the TypeScript tests**, written with Swift Testing (`import Testing`). HTTP is stubbed with a `URLProtocol`. No test talks to a real server.
-- **What iOS changes:**
-  - Settings are `config.json` in Application Support, with the same keys as `config.toml`. Tokens are kept in the Keychain, never in the file.
-  - There is one process, so there are no cross-process locks. The download worker and offline sync keep an in-process `Storage.tryLock` lease instead.
-  - Downloads go to `Documents/Downloads`, which the Files app shows, and transfer in a background `URLSession`.
-  - The app owns the play queue and the controls. mpv owned them on the desktop, so `player.ts` is ported against `PlaybackEngine` instead.
-  - Discord Rich Presence and the mpv-specific settings (path, extra arguments, `mpv.conf`, the skip key) have no iOS equivalent.
-- **Concurrency:** Swift 6 language mode. The `@MainActor` modules use `app.spawn {}` (a tracked `Task`; tests `await app.settled()`) where the TypeScript uses `app.spawn`, and `Task.sleep` loops where it uses `setInterval`. PlexKit and SeerrKit are free of actor isolation and `Sendable`.
+- **Behaviour lives in Rust.** A change to what the app does (sessions, playback, downloads, smart downloads, preferences, Seerr, administration) goes in `crates/core` and, when the app needs a new command, in `crates/ffi/src/commands.rs`. Swift only wraps it: add a `Commands` function with the command's arguments as labels and decode the reply into a `Codable` type that matches the Rust shape (camelCase keys unless the Rust type says otherwise).
+- **Commands.** `app.call`/`app.run` are async; `app.callNow`/`app.runNow` block for the quick ones the screens read while drawing (snapshot, settings, playback state, the downloads list). Progress goes through `app.watch` and a `progressId` argument.
+- **The player.** The core drives playback through an mpv-style connection (`engine_send` and `engineReceive`); `Player.Shim` answers it with the app's `PlaybackEngine` and turns the engine's events into mpv's property changes and events.
+- **What iOS changes:** settings are `config.json` in Application Support, with the same keys as `config.toml`; tokens are kept in the Keychain. Downloads go to `Documents/Downloads`, which the Files app shows, and transfer while the app is open (the core keeps their paths relative to that folder across app updates). Discord Rich Presence and the mpv-specific settings have no iOS equivalent.
+- **Tests** use Swift Testing (`import Testing`). `PatinaCoreTests` check the wrappers against the real core and the types against the core's JSON; behaviour is tested in Rust.
 
 ## UI
 

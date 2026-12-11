@@ -137,6 +137,21 @@ pub struct NowPlaying {
     pub live: bool,
     /// A downloaded file played offline.
     pub local: bool,
+    /// The intro or credits being played, while a skip is on offer.
+    pub marker: Option<SkipMarker>,
+}
+
+/// An intro or credits marker the player can skip.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkipMarker {
+    /// `intro` or `credits`.
+    pub kind: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Skipping moves on to the next item (the final credits with something queued after, or
+    /// "stop after this") rather than seeking past the marker.
+    pub skips_to_next: bool,
 }
 
 /// The running play queue, in play order.
@@ -334,6 +349,17 @@ pub struct Inner {
     pub tracks: Mutex<Option<(String, Arc<Vec<Metadata>>)>>,
     /// Reversible actions of the current account and server (see [`crate::undo`]).
     pub undo: Mutex<crate::undo::Stack>,
+    // Each module's own state, so two `AppState`s in one process (tests, an embedding app)
+    // never share a player, a reporter or another account's connections.
+    pub(crate) player: crate::player::Service,
+    pub(crate) controls: crate::controls::Service,
+    pub(crate) failure: crate::failure::Service,
+    pub(crate) report: crate::report::Service,
+    pub(crate) servers: crate::servers::Service,
+    pub(crate) seerr: crate::seerr::Service,
+    pub(crate) downloads: crate::downloads::Service,
+    pub(crate) smart: crate::smart::Service,
+    pub(crate) presence: crate::presence::Service,
 }
 
 /// Cheap handle to the shared state.
@@ -350,7 +376,6 @@ impl std::ops::Deref for AppState {
 impl AppState {
     /// Load the settings; background work runs on `runtime`.
     pub fn new(sink: Arc<dyn EventSink>, runtime: tokio::runtime::Handle) -> Self {
-        let _ = crate::RUNTIME.set(runtime.clone());
         let app = Self(Arc::new(Inner {
             sink,
             runtime,
@@ -369,6 +394,15 @@ impl AppState {
             pending: Mutex::new(None),
             tracks: Mutex::new(None),
             undo: Mutex::new(Default::default()),
+            player: Default::default(),
+            controls: Default::default(),
+            failure: Default::default(),
+            report: Default::default(),
+            servers: Default::default(),
+            seerr: Default::default(),
+            downloads: Default::default(),
+            smart: Default::default(),
+            presence: Default::default(),
         }));
         let weak = Arc::downgrade(&app.0);
         app.spawn(async move {
@@ -379,7 +413,7 @@ impl AppState {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 let Some(inner) = weak.upgrade() else { break };
                 let app = Self(inner);
-                let list = crate::downloads::list();
+                let list = crate::downloads::list(&app);
                 let next = serde_json::to_string(&list).unwrap_or_default() + &crate::smart::fingerprint();
                 if next != downloads { downloads = next; app.emit(CoreEvent::Downloads(list.clone())); }
                 if list.iter().any(|d| matches!(d.state, crate::downloads::State::Queued | crate::downloads::State::Downloading)) {
@@ -436,7 +470,14 @@ impl AppState {
     }
 
     pub fn client_info(&self) -> ClientInfo {
-        ClientInfo::new(self.settings.read().unwrap().client_id.clone(), config::PRODUCT, config::VERSION)
+        let mut info = ClientInfo::new(self.settings.read().unwrap().client_id.clone(), config::PRODUCT, config::VERSION);
+        if let Some(d) = crate::platform::get().and_then(|p| p.device.as_ref()) {
+            info.platform = d.platform.clone();
+            info.platform_version = d.platform_version.clone();
+            info.device = d.device.clone();
+            info.device_name = d.device_name.clone();
+        }
+        info
     }
 
     pub fn settings(&self) -> Settings {

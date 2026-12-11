@@ -1,5 +1,5 @@
-// Port of desktop/core/log.ts.
-// Logging for the core. PATINA_LOG ("debug", "info", "warn", "error", or "off") sets the
+// Logging for the app side of the core.
+// PATINA_LOG ("debug", "info", "warn", "error", or "off") sets the
 // level (default: info). Messages go to the unified log (Console.app, `log stream`) under
 // the app's subsystem, with the module name as the category, instead of stderr.
 

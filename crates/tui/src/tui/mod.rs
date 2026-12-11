@@ -40,6 +40,7 @@ impl EventSink for TuiSink {
 pub async fn run() -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let core = AppState::new(Arc::new(TuiSink(tx.clone())), tokio::runtime::Handle::current());
+    crate::keep(&core);
     let mut accent = core.settings().tui.accent;
     let mut theme = ui::Theme::new(&accent);
     let mut app = App::new(core.clone(), tx);

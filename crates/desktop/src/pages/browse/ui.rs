@@ -131,26 +131,7 @@ pub fn alert(id: &'static str, icon: IconName, title: Option<SharedString>, text
         .when_some(action, |d, (label, run)| d.child(Button::new(id).outline().xsmall().label(label).on_click(move |_, window, cx| run(window, cx))))
 }
 
-/// How a [`badge`] is coloured.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Plain,
-    Tint,
-    Danger,
-}
-
-/// An outline badge.
-pub fn badge(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
-    let theme = cx.theme();
-    let tint = store(cx).read(cx).tint();
-    let d = div().flex_none().px_2().py_0p5().rounded(px(6.)).border_1().text_xs().font_medium().line_height(px(16.)).whitespace_nowrap();
-    match tone {
-        Tone::Plain => d.border_color(theme.border),
-        Tone::Tint => d.border_color(tint.opacity(0.4)).bg(tint.opacity(0.1)).text_color(tint),
-        Tone::Danger => d.border_color(theme.danger.opacity(0.4)).text_color(theme.danger),
-    }
-    .child(text.into())
-}
+pub use crate::widgets::{Tone, toned_badge as badge};
 
 /// A native-select look-alike `width` wide (or as wide as its parent): an outline button showing
 /// the choice, with a menu of the options.

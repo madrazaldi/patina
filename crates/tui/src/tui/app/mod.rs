@@ -304,7 +304,7 @@ impl App {
         Self {
             show_inspector: tui.show_inspector,
             stage: core.snapshot().stage,
-            core,
+            core: core.clone(),
             tx,
             login: Login::default(),
             session: None,
@@ -328,11 +328,11 @@ impl App {
             now_playing: None,
             np_at: Instant::now(),
             queue: None,
-            playback: controls::playback_state(),
-            failure: failure::current(),
+            playback: controls::playback_state(&core),
+            failure: failure::current(&core),
             lyrics: None,
             queue_after: None,
-            downloads: downloads::list(),
+            downloads: downloads::list(&core),
             view_task: crate::tui::task::TaskSlot::default(),
             inspector_scroll: 0,
             last_selected: None,
@@ -784,7 +784,7 @@ impl App {
             CoreEvent::NowPlaying(np) => {
                 self.now_playing = np.map(|b| *b);
                 self.np_at = Instant::now();
-                patina_core::presence::update(self.now_playing.as_ref(), &self.core.settings().player);
+                patina_core::presence::update(&self.core, self.now_playing.as_ref(), &self.core.settings().player);
                 match (&self.now_playing, &self.modal) {
                     (None, Some(Modal::Queue { .. } | Modal::Lyrics { .. } | Modal::Player { .. })) => self.modal = None,
                     (Some(_), Some(Modal::Lyrics { .. })) => self.load_lyrics(),

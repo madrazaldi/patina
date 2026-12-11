@@ -6,12 +6,22 @@ mod search;
 mod tui;
 
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use cli::Cli;
+use patina_core::state::AppState;
+
+/// Every core this run made, so mpv is closed and reports are flushed on exit.
+static APPS: Mutex<Vec<AppState>> = Mutex::new(Vec::new());
+
+/// Remember `app` for the shutdown at exit.
+pub(crate) fn keep(app: &AppState) {
+    APPS.lock().unwrap().push(app.clone());
+}
 
 /// Past this size the log is moved to `patina-tui.log.1` (replacing the older one) at startup.
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
@@ -54,7 +64,9 @@ fn main() -> ExitCode {
     };
     let result = runtime.block_on(run(cli));
     // Closes mpv if it is still open; must run outside the runtime.
-    patina_core::player::shutdown();
+    for app in std::mem::take(&mut *APPS.lock().unwrap()) {
+        patina_core::player::shutdown(&app);
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

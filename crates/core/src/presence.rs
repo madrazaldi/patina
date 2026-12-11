@@ -56,8 +56,12 @@ pub fn lines(item: &Metadata) -> (String, Option<String>, Option<String>) {
     }
 }
 
-static LAST: Mutex<Option<Shown>> = Mutex::new(None);
-static DISCORD: Mutex<Option<Sender<Option<Presence>>>> = Mutex::new(None);
+/// This module's share of [`AppState`]: what was last shown, and the Discord thread's inbox.
+#[derive(Default)]
+pub(crate) struct Service {
+    last: Mutex<Option<Shown>>,
+    discord: Mutex<Option<Sender<Option<Presence>>>>,
+}
 
 /// Rich presence contents.
 #[derive(Clone, Debug)]
@@ -71,12 +75,12 @@ struct Presence {
 }
 
 /// Follow the now-playing state. Cheap when nothing changed.
-pub fn update(np: Option<&NowPlaying>, settings: &PlayerSettings) {
+pub fn update(app: &crate::AppState, np: Option<&NowPlaying>, settings: &PlayerSettings) {
     let app_id = settings.discord_app_id.trim();
     let discord = (settings.discord && !app_id.is_empty()).then(|| app_id.to_string());
     let shown = np.map(|np| Shown { discord: discord.clone(), ..Shown::of(np) });
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = app.presence.last.lock().unwrap();
         if Shown::same(last.as_ref(), shown.as_ref()) {
             return;
         }
@@ -101,7 +105,7 @@ pub fn update(np: Option<&NowPlaying>, settings: &PlayerSettings) {
             span: (!np.paused && np.duration_ms > 0).then(|| (start, start + np.duration_ms)),
         }
     });
-    let mut tx = DISCORD.lock().unwrap();
+    let mut tx = app.presence.discord.lock().unwrap();
     if tx.is_none() {
         if presence.is_none() {
             return;

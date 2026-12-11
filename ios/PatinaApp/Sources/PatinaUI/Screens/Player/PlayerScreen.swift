@@ -160,15 +160,24 @@ struct VideoPlayer: View {
         let app = store.app!
         let engine = engine
         let store = store
+        // Each closure is typed on its own: one expression holding all of them is more than
+        // the type checker can report an error for.
+        let togglePause: () -> Void = { Commands.control(app, command: .togglePause) }
+        let seek: (Double) -> Void = { seconds in Commands.control(app, command: .seekTo(seconds: seconds)) }
+        let previous: () -> Void = { Commands.control(app, command: .previous) }
+        let next: () -> Void = { Commands.control(app, command: .next) }
+        // Held for 2x: straight to the engine, so the speed the core keeps is untouched.
+        let speedBoost: (Bool) -> Void = { on in
+            let normal: Double = store.playback?.speed ?? 1
+            engine.setRate(on ? 2 : normal)
+        }
+        var thumbnail: ((Double) async -> CGImage?)?
+        if state.supportsThumbnails {
+            thumbnail = { seconds in await engine.scrubThumbnail(at: seconds) }
+        }
         return PlayerTransportActions(
-            togglePause: { Commands.control(app, command: .togglePause) },
-            seek: { Commands.control(app, command: .seekTo(seconds: $0)) },
-            previous: { Commands.control(app, command: .previous) },
-            next: { Commands.control(app, command: .next) },
-            close: close,
-            // Held for 2x: straight to the engine, so the speed the core keeps is untouched.
-            speedBoost: { on in engine.setRate(on ? 2 : store.playback?.speed ?? 1) },
-            thumbnail: state.supportsThumbnails ? { await engine.scrubThumbnail(at: $0) } : nil
+            togglePause: togglePause, seek: seek, previous: previous, next: next, close: close,
+            speedBoost: speedBoost, thumbnail: thumbnail
         )
     }
 

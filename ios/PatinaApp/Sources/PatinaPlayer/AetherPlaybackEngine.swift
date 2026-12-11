@@ -225,11 +225,13 @@ public final class AetherPlaybackEngine: PlaybackEngine {
 
     public func selectAudio(streamIndex: Int) async {
         guard streamIndex != engine.activeAudioTrackIndex else { return }
+        // A new item (or a stop) while this waits makes the wait about something gone.
+        let generation = generation
         engine.selectAudioTrack(index: streamIndex)
         // The switch rebuilds the session at the playhead; it is done when the engine names the new
         // track and the rebuilt session is ready. The engine logs and ignores a switch it refuses.
         let deadline = ContinuousClock.now + .seconds(15)
-        while ContinuousClock.now < deadline, !Task.isCancelled, hasItem {
+        while ContinuousClock.now < deadline, !Task.isCancelled, hasItem, generation == self.generation {
             if engine.activeAudioTrackIndex == streamIndex, engine.isSessionReady { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -300,25 +302,25 @@ public final class AetherPlaybackEngine: PlaybackEngine {
     private func observe() {
         let clock = engine.clock
         clock.$currentTime
-            .sink { [weak self] time in self?.clockTicked(time) }
+            .onMain { [weak self] time in self?.clockTicked(time) }
             .store(in: &subscriptions)
         clock.$sourceTime
-            .sink { [weak self] time in self?.sourceTimeTicked(time) }
+            .onMain { [weak self] time in self?.sourceTimeTicked(time) }
             .store(in: &subscriptions)
         clock.$bufferedPosition
-            .sink { [weak self] buffered in self?.bufferedPosition = buffered }
+            .onMain { [weak self] buffered in self?.bufferedPosition = buffered }
             .store(in: &subscriptions)
         engine.$state
-            .sink { [weak self] state in self?.stateChanged(state) }
+            .onMain { [weak self] state in self?.stateChanged(state) }
             .store(in: &subscriptions)
         engine.$playbackPhase
-            .sink { [weak self] phase in self?.phaseChanged(phase) }
+            .onMain { [weak self] phase in self?.phaseChanged(phase) }
             .store(in: &subscriptions)
         engine.$duration
-            .sink { [weak self] duration in self?.readDuration(duration) }
+            .onMain { [weak self] duration in self?.readDuration(duration) }
             .store(in: &subscriptions)
         engine.$subtitleCues
-            .sink { [weak self] cues in
+            .onMain { [weak self] cues in
                 guard let self else { return }
                 allCues = cues
                 setActiveCues(at: engine.clock.sourceTime)
@@ -338,11 +340,11 @@ public final class AetherPlaybackEngine: PlaybackEngine {
             .sink { [weak self] _, _ in Task { @MainActor in self?.readTracks() } }
             .store(in: &subscriptions)
         engine.$mediaChapters
-            .sink { [weak self] chapters in self?.chapters = chapters.map(EngineMapping.chapter) }
+            .onMain { [weak self] chapters in self?.chapters = chapters.map(EngineMapping.chapter) }
             .store(in: &subscriptions)
         engine.$activeAudioTrackIndex
             .removeDuplicates()
-            .sink { [weak self] id in
+            .onMain { [weak self] id in
                 guard let self, itemLoaded, id != audioTrackID else { return }
                 audioTrackID = id
                 emit(.audioTrack(id))
@@ -350,7 +352,7 @@ public final class AetherPlaybackEngine: PlaybackEngine {
             .store(in: &subscriptions)
         engine.$activeSubtitleTrackIndex
             .removeDuplicates()
-            .sink { [weak self] id in
+            .onMain { [weak self] id in
                 guard let self else { return }
                 let subtitle = EngineMapping.subtitle(trackID: id)
                 guard itemLoaded, subtitle != self.subtitle else { return }
@@ -532,5 +534,22 @@ public final class AetherPlaybackEngine: PlaybackEngine {
 
     private func emit(_ event: EngineEvent) {
         onEvent?(event)
+    }
+}
+
+private extension Publisher where Failure == Never {
+    /// `sink` that runs on the main actor: at once when the value is published on the main
+    /// thread (keeping the engine's order with what the caller does next), otherwise on the
+    /// main queue's next turn, so an engine that publishes from another thread can't touch
+    /// main-actor state off it.
+    func onMain(_ receive: @escaping @MainActor @Sendable (Output) -> Void) -> AnyCancellable {
+        sink { value in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { receive(value) }
+            } else {
+                nonisolated(unsafe) let value = value
+                DispatchQueue.main.async { receive(value) }
+            }
+        }
     }
 }

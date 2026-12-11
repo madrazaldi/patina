@@ -532,7 +532,7 @@ impl App {
             _ => {}
         }
         if matches!(key, SettingKey::Discord | SettingKey::DiscordAppId) {
-            patina_core::presence::update(self.now_playing.as_ref(), &s.player);
+            patina_core::presence::update(&self.core, self.now_playing.as_ref(), &s.player);
         }
         self.refresh_local(&Source::Settings);
     }

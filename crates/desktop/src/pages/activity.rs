@@ -81,7 +81,8 @@ pub struct Activity {
     revision: u64,
     sessions_tick: u64,
     _subs: Vec<Subscription>,
-    _tick: Task<()>,
+    /// Polls the open tab: sessions for their progress, tasks because they have no events.
+    tick: Option<Task<()>>,
 }
 
 impl Activity {
@@ -94,23 +95,6 @@ impl Activity {
             }
             cx.notify();
         })];
-        // Sessions refetch on server events; the slow tick only keeps their progress
-        // moving. Transcodes have no events, so they poll.
-        let tick = cx.spawn(async move |this, cx| {
-            let mut secs = 0u64;
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                secs += 1;
-                let alive = this.update(cx, |a, cx| match a.pane {
-                    Pane::Playing if secs.is_multiple_of(15) => a.load(cx),
-                    Pane::Tasks if secs.is_multiple_of(5) => a.load(cx),
-                    _ => {}
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
         let s = store(cx).read(cx);
         let mut this = Self {
             pane: Pane::Playing,
@@ -124,10 +108,32 @@ impl Activity {
             revision: s.revision,
             sessions_tick: s.sessions_tick,
             _subs: subs,
-            _tick: tick,
+            tick: None,
         };
         this.load(cx);
+        this.retick(cx);
         this
+    }
+
+    /// Sessions refetch on server events; a slow poll only keeps their progress moving.
+    /// Transcodes have no events, so they poll faster. History waits for revisions.
+    fn retick(&mut self, cx: &mut Context<Self>) {
+        let every = match self.pane {
+            Pane::Playing => Duration::from_secs(15),
+            Pane::Tasks => Duration::from_secs(5),
+            _ => {
+                self.tick = None;
+                return;
+            }
+        };
+        self.tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(every).await;
+                if this.update(cx, |a, cx| a.load(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Fetch what the open tab shows.
@@ -189,6 +195,7 @@ impl Activity {
         if self.pane != pane {
             self.pane = pane;
             self.load(cx);
+            self.retick(cx);
             cx.notify();
         }
     }
