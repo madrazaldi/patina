@@ -15,7 +15,7 @@ impl App {
                     s.input.push_str(text.trim());
                     self.search_changed();
                 } else if let Some(Modal::Input(i)) = &mut self.modal {
-                    i.value.push_str(text.trim());
+                    i.value.push_str(&one_line(&text));
                 } else if let Some(col) = self.columns.last_mut().filter(|c| c.filtering) {
                     col.filter.push_str(text.trim());
                     col.refilter(&mut self.fuzzy);
@@ -329,7 +329,8 @@ impl App {
                     i.value.clear();
                     Some(Modal::Input(i))
                 }
-                KeyCode::Char(c) => {
+                // Other Ctrl and Alt chords are shortcuts, not text.
+                KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                     i.value.push(c);
                     Some(Modal::Input(i))
                 }
@@ -524,5 +525,21 @@ impl App {
         if self.modal.is_none() {
             self.modal = next;
         }
+    }
+}
+
+/// Pasted text as one line: a single-line field can't hold a newline.
+fn one_line(text: &str) -> String {
+    text.trim().split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pastes_become_one_line() {
+        assert_eq!(one_line("  abc  "), "abc");
+        assert_eq!(one_line("one\r\ntwo\n\nthree\n"), "one two three");
     }
 }

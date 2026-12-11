@@ -16,6 +16,11 @@ git rev-parse -q --verify "refs/tags/v$version" >/dev/null && { echo "tag v$vers
 sed -i.bak "/^\[workspace.package\]/,/^\[/ s/^version = \".*\"/version = \"$version\"/" Cargo.toml && rm Cargo.toml.bak
 cargo update --workspace --quiet
 
+# Keep the iOS app in step: Config.VERSION takes the full version, MARKETING_VERSION
+# only the numeric part (App Store versions can't carry a pre-release suffix).
+sed -i.bak "s/static let VERSION = \".*\"/static let VERSION = \"$version\"/" ios/PatinaKit/Sources/PatinaCore/Config.swift && rm ios/PatinaKit/Sources/PatinaCore/Config.swift.bak
+sed -i.bak "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = ${version%%-*};/" ios/Patina.xcodeproj/project.pbxproj && rm ios/Patina.xcodeproj/project.pbxproj.bak
+
 git commit -qam "Release v$version"
 git tag -a "v$version" -m "Patina v$version"
 echo "Tagged v$version. Push it with:"

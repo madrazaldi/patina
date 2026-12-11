@@ -93,7 +93,7 @@ impl Palette {
         if s.live_tv {
             cmd("livetv".into(), "Live TV".into(), "Go to", "dvr channels guide", Some(IconName::Tv), go(Route::LiveTv));
         }
-        if !s.downloads.is_empty() {
+        {
             cmd("downloads".into(), "Downloads".into(), "Go to", "offline", Some(IconName::Download), go(Route::Downloads));
         }
         if s.seerr {
@@ -175,7 +175,6 @@ impl Palette {
                     "server change",
                     Some(IconName::ArrowLeftRight),
                     Rc::new(move |_, cx| {
-                        nav(cx).update(cx, |n, cx| n.reset(cx));
                         let app = core(cx);
                         let id = id.clone();
                         store::act(cx, async move { session::switch_server(&app, &id).await }, None, false);
@@ -374,7 +373,7 @@ impl Render for Palette {
                     .border_color(theme.border)
                     .child(Input::new(&self.input).appearance(false).prefix(Icon::new(IconName::Search).size_4().text_color(theme.muted_foreground))),
             )
-            .child(div().id("palette-list").max_h(px(420.)).overflow_y_scroll().track_scroll(&self.scroll).p_1().children(rows))
+            .child(div().id("palette-list").max_h(px(420.)).overflow_y_scroll().restrict_scroll_to_axis().track_scroll(&self.scroll).p_1().children(rows))
             .child(
                 h_flex()
                     .gap_4()

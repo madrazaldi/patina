@@ -384,9 +384,9 @@ pub async fn server_stats(app: &AppState, timespan: u32, since: i64) -> Result<S
 /// user's Downloads folder (else the downloads folder). Returns the file.
 pub async fn save_diagnostics(app: &AppState, what: &str) -> Result<PathBuf> {
     let server = app.server()?;
-    let bytes = match what {
-        "logs" => server.download_logs().await?,
-        "database" => server.download_database().await?,
+    let kind = match what {
+        "logs" => "logs",
+        "database" => "databases",
         other => return Err(anyhow!("Unknown diagnostics {other}.")),
     };
     let dir = directories::UserDirs::new()
@@ -395,7 +395,25 @@ pub async fn save_diagnostics(app: &AppState, what: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let path = dir.join(format!("plex-{what}-{stamp}.zip"));
-    std::fs::write(&path, bytes)?;
+    // Stream to a partial file so a big database never sits in memory and a
+    // failed transfer leaves no half-written zip behind.
+    let part = path.with_extension("zip.part");
+    let result = async {
+        let mut resp = server.diagnostics(kind).await?;
+        let mut file = tokio::fs::File::create(&part).await?;
+        while let Some(chunk) = resp.chunk().await? {
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        drop(file);
+        tokio::fs::rename(&part, &path).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result?;
     Ok(path)
 }
 

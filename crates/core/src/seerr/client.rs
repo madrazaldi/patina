@@ -297,9 +297,18 @@ impl SeerrClient {
             slot.get_or_insert_with(|| {
                 let this = self.clone();
                 async move {
-                    let done = this.sign_in().await;
-                    *this.0.signing_in.lock().unwrap() = None;
-                    done
+                    // Free the slot however the sign-in ends (also on panic or cancellation),
+                    // so a later request can try again.
+                    struct Clear(SeerrClient);
+                    impl Drop for Clear {
+                        fn drop(&mut self) {
+                            if let Ok(mut slot) = self.0.0.signing_in.lock() {
+                                *slot = None;
+                            }
+                        }
+                    }
+                    let _clear = Clear(this.clone());
+                    this.sign_in().await
                 }
                 .boxed()
                 .shared()

@@ -9,6 +9,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The Python interpreter for the mock servers: `python3`, or `python` where only that exists (Windows).
+fn python() -> &'static str {
+    static FOUND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let works = |name: &str| Command::new(name).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        if works("python3") { "python3" } else { "python" }
+    })
+}
+
 #[test]
 fn interrupted_downloads_and_offline_sync() {
     download_reliability("normal");
@@ -32,7 +41,7 @@ fn download_reliability(validator: &str) {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py");
     let events_path = temp.path().join("events.log");
     let events = std::fs::File::create(&events_path).unwrap();
-    let mut server = Command::new("python3")
+    let mut server = Command::new(python())
         .arg(script)
         .args(["--port", "0", "--download-delay", "0.012", "--drop-download-once"])
         .args(["--resume-validator", validator, "--missing-metadata", "999998"])
@@ -334,7 +343,7 @@ fn reports_worker_run(mock_args: &[&str]) {
             .success()
     );
     let events_path = temp.path().join("events.log");
-    let mut server = Command::new("python3")
+    let mut server = Command::new(python())
         .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py"))
         .args(["--port", "0"])
         .args(mock_args)
@@ -438,7 +447,7 @@ fn mpv_queue_stays_on_its_server_after_a_switch() {
                 .unwrap()
                 .success()
         );
-        let mut child = Command::new("python3")
+        let mut child = Command::new(python())
             .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py"))
             .args(["--port", "0", "--name", name, "--machine", machine, "--seed", seed, "--media"])
             .arg(&media)
@@ -526,7 +535,7 @@ fn mpv_transcode_gets_the_automatic_track_choice() {
     std::fs::create_dir_all(&media).unwrap();
     std::fs::write(media.join("movie.mkv"), vec![7u8; 4096]).unwrap();
     let events_path = temp.path().join("events.log");
-    let mut server = Command::new("python3")
+    let mut server = Command::new(python())
         .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py"))
         .args(["--port", "0", "--media"])
         .arg(&media)
@@ -612,7 +621,7 @@ fn mpv_failure_controls_and_resume() {
     std::fs::create_dir_all(&media).unwrap();
     // Not a media file: the first attempt fails, and the worker swaps in a real one before retrying.
     std::fs::write(media.join("movie.mkv"), vec![7u8; 4096]).unwrap();
-    let mut server = Command::new("python3")
+    let mut server = Command::new(python())
         .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py"))
         .args(["--port", "0", "--media"])
         .arg(&media)

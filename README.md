@@ -92,7 +92,7 @@ The desktop app and the terminal client have the same features; the terminal cli
 - Intro and credits skipping uses Plex markers: press **TAB** when prompted, or turn on auto-skip.
 - Quality is Original (direct play) by default. You can choose server transcoding at a range of bitrates instead.
 - A now-playing bar in the app lets you play/pause, seek, skip or stop.
-- Media keys and headphone buttons are handled by mpv itself (its macOS media-key support, or an MPRIS script on Linux); the desktop app does not register its own OS media controls. Optional **Discord Rich Presence**: create an application at discord.com/developers (its name is what Discord shows) and paste its ID in **Settings → Player**.
+- Media keys and headphone buttons are handled by mpv itself (its own media-controls support, or an MPRIS script on Linux); Patina does not register its own OS media controls. Turn off **System media controls** in **Settings → Player** to stop mpv from taking them. Optional **Discord Rich Presence**: create an application at discord.com/developers (its name is what Discord shows) and paste its ID in **Settings → Player**.
 
 ## Requirements
 
@@ -151,7 +151,7 @@ When the server can't be reached, `d` browses and plays your downloads offline.
 ### Differences from the desktop app
 
 - Artwork is not shown; items are text, with a details panel.
-- There are no OS media controls; playback is controlled with the keys below or in mpv. Discord Rich Presence works as in the GUI (**Settings → Player**).
+- Playback is controlled with the keys below or in mpv; mpv answers media keys as in the desktop app (**System media controls** in Settings). Discord Rich Presence works as in the GUI (**Settings → Player**).
 - Server statistics are text bars instead of charts.
 - There is no Seerr integration; its settings are kept when the terminal client saves the config.
 - Sign-in, settings and downloads are shared with the desktop app. The terminal client has its own section of settings (accent colour, details panel, watch status and counts, hide watched).
@@ -251,7 +251,7 @@ patina-tui libraries                library sections
 patina-tui ls <key|/path>           an item's children, or any Plex path
 patina-tui search <query> [--all-servers]
                                     --all-servers: one line per title with each server's copy and quality
-patina-tui pick [--kind movie|show|any] [--watched] [--max-minutes N] [--genre G]… [--content-rating R]…
+patina-tui pick [--kind movie|show|any] [--watched] [--min-minutes N] [--max-minutes N] [--genre G]… [--content-rating R]…
           [--library id|name]… [--year-from Y] [--year-to Y] [--min-rating N] [-n COUNT] [--exclude KEYS]
                                     random candidates to watch; --exclude skips earlier picks
 patina-tui continue                 continue watching
@@ -351,7 +351,7 @@ cargo run -p patina-tui -- search --all-servers ember
 python3 tools/mock_seerr.py --media /path/to/media --port 5055 --pending
 ```
 
-Debug builds of the desktop app (`cargo run -p patina-desktop`) also accept `PATINA_ROUTE=/item/100` (also `/pick`, `/search`, `/library/1` and so on; opens a page) and `PATINA_PLAY=<ratingKey>` (starts playback).
+Debug builds of the desktop app (`cargo run -p patina-desktop`) also accept `PATINA_ROUTE=/item/100` (also `/pick`, `/search?q=…`, `/library/1` and so on; opens a page) and `PATINA_PLAY=<ratingKey>` (starts playback).
 
 ## Releasing
 

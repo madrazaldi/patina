@@ -195,12 +195,16 @@ struct Slot {
     wan: i64,
 }
 
+/// Most bars a bandwidth chart draws.
+const MAX_SLOTS: i64 = 2_000;
+
 /// Buckets on a continuous axis aligned to the server's own boundaries, so quiet periods show as gaps.
 fn slots(buckets: &[Bucket], since: i64, step: i64, now: i64) -> Vec<Slot> {
     let end = now.max(buckets.last().map_or(0, |b| b.at));
     let base = buckets.first().map_or(since, |b| b.at);
     let start = base - ((base - since) / step).max(0) * step;
-    let n = (((end - start) / step) + 1).max(1) as usize;
+    // A corrupt timestamp must not ask for millions of bars.
+    let n = (((end - start) / step) + 1).clamp(1, MAX_SLOTS) as usize;
     let mut out: Vec<Slot> = (0..n).map(|i| Slot { at: start + i as i64 * step, lan: 0, wan: 0 }).collect();
     for b in buckets {
         let i = (b.at - start).div_euclid(step);
@@ -303,11 +307,15 @@ pub struct Server {
 impl Server {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search all settings"));
-        let subs = vec![cx.subscribe_in(&filter, window, |_, _, e: &InputEvent, _, cx| {
-            if matches!(e, InputEvent::Change) {
-                cx.notify();
-            }
-        })];
+        let subs = vec![
+            cx.subscribe_in(&filter, window, |_, _, e: &InputEvent, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            // Live scans and section edits arrive through the store.
+            cx.observe(&store(cx), |_, _, cx| cx.notify()),
+        ];
         let mut this = Self {
             pane: Pane::Overview,
             period: Period::Day,
@@ -1342,6 +1350,13 @@ mod tests {
         assert_eq!(s[1], Slot { at: 7200, lan: 1, wan: 2 });
         assert_eq!(s[2], Slot { at: 10_800, lan: 0, wan: 0 });
         assert_eq!(s[3].lan, 3);
+    }
+
+    #[test]
+    fn a_corrupt_timestamp_does_not_explode_the_chart() {
+        let b = |at, lan, wan| Bucket { at, lan, wan };
+        let s = slots(&[b(0, 1, 0), b(i64::MAX / 2, 1, 0)], 0, 3600, 7200);
+        assert_eq!(s.len(), MAX_SLOTS as usize);
     }
 
     #[test]

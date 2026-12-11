@@ -427,7 +427,7 @@ impl Render for Prefs {
                         .id("library-prefs")
                         .mt_4()
                         .max_h(window.viewport_size().height * 0.6)
-                        .overflow_y_scroll()
+                        .overflow_y_scroll().restrict_scroll_to_axis()
                         .rounded(px(8.))
                         .border_1()
                         .border_color(theme.border)

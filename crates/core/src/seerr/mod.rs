@@ -781,7 +781,7 @@ pub fn is_tmdb_title(m: &Metadata, media_type: SeerrMediaType, tmdb_id: i64, tit
 /// Seerr's rating key names an item on the Plex server Seerr syncs with, which may not be
 /// the one Patina is connected to: keep it only if this server has the same title there.
 pub async fn plex_copy(server: &PlexServer, t: &SeerrTitle) -> Option<String> {
-    plex_copy_with(|key| async move { server.metadata(&key, MetadataOptions::full()).await }, t, PLEX_CHECK).await
+    plex_copy_with(|key| async move { server.metadata(&key, MetadataOptions::default()).await }, t, PLEX_CHECK).await
 }
 
 /// [`plex_copy`] with the lookup of the Plex item and the time to wait for it given.
@@ -985,25 +985,35 @@ async fn requests_of(entry: &Entry, filter: RequestFilter, page: u32, mine: bool
             requested_by: mine.then_some(user.id),
         })
         .await?;
-    let results = futures::future::join_all(got.results.iter().map(async |r| {
-        let media_type = r.kind.or(r.media.as_ref().and_then(|m| m.media_type)).unwrap_or(SeerrMediaType::Movie);
-        let tmdb_id = r.media.as_ref().and_then(|m| m.tmdb_id);
-        let mut title = tmdb_id.and_then(|id| known(media_type, id));
-        if title.is_none() && let Some(id) = tmdb_id {
-            // Shown by its TMDB id instead when Seerr can't say.
-            if let Ok((t, _)) = raw_title(entry, media_type, id).await {
-                remember(media_type, id, &t);
-                title = Some((&t).into());
-            }
+    let kind_of = |r: &RawMediaRequest| r.kind.or(r.media.as_ref().and_then(|m| m.media_type)).unwrap_or(SeerrMediaType::Movie);
+    // Look each unknown title up once, even when several requests share it.
+    let mut missing: Vec<(SeerrMediaType, i64)> = got
+        .results
+        .iter()
+        .filter_map(|r| Some((kind_of(r), r.media.as_ref()?.tmdb_id?)))
+        .filter(|(kind, id)| known(*kind, *id).is_none())
+        .collect();
+    missing.sort_by_key(|(kind, id)| (*kind == SeerrMediaType::Tv, *id));
+    missing.dedup();
+    futures::future::join_all(missing.into_iter().map(async |(kind, id)| {
+        if let Ok((t, _)) = raw_title(entry, kind, id).await {
+            remember(kind, id, &t);
         }
+    }))
+    .await;
+    let results = got.results.iter().map(|r| {
+        let media_type = kind_of(r);
+        let tmdb_id = r.media.as_ref().and_then(|m| m.tmdb_id);
+        // Shown by its TMDB id instead when Seerr can't say.
+        let title = tmdb_id.and_then(|id| known(media_type, id));
         let r = RawMediaRequest { kind: Some(media_type), ..r.clone() };
         let mut out = request_from(&r, Some(user.id), title.as_ref());
         if out.title.is_empty() {
             out.title = format!("TMDB {}", tmdb_id.map_or_else(|| "?".to_owned(), |id| id.to_string()));
         }
         out
-    }))
-    .await;
+    })
+    .collect();
     Ok(SeerrPage { page: count(got.page_info.page), pages: count(got.page_info.pages), results })
 }
 

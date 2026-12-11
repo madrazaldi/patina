@@ -15,3 +15,8 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  - package-ecosystem: swift
+    directory: /ios/PatinaKit
+    schedule:
+      interval: weekly

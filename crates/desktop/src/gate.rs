@@ -387,6 +387,11 @@ impl Render for Gate {
                             None => "Offline".to_string(),
                         }))
                         .child(div().flex_1())
+                        .child(Button::new("offline-back").ghost().small().label("Back").on_click(cx.listener(|this, _, _, cx| {
+                            this.offline = None;
+                            cx.notify();
+                        })))
+                        .child(Button::new("offline-signout").ghost().small().label("Sign out").on_click(|_, _, cx| session::sign_out(&core(cx))))
                         .child(match connecting {
                             Some(_) => Spinner::new().into_any_element(),
                             None => Button::new("retry").outline().small().label("Try again").on_click(|_, _, cx| Self::retry(cx)).into_any_element(),
@@ -401,7 +406,7 @@ impl Render for Gate {
             .id("gate")
             .size_full()
             .flex()
-            .overflow_y_scroll()
+            .overflow_y_scroll().restrict_scroll_to_axis()
             .p_10()
             .child(
                 v_flex()

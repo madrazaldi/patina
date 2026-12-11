@@ -176,7 +176,8 @@ fn changing(items: impl IntoIterator<Item = Metadata>, watched: bool) -> Vec<Wat
     items
         .into_iter()
         .map(|m| WatchState::of(&m))
-        .filter(|s| if watched { !s.watched } else { s.watched || s.offset > 0 })
+        // Marking watched also clears a resume position, as when re-watching.
+        .filter(|s| s.offset > 0 || s.watched != watched)
         .collect()
 }
 
@@ -222,8 +223,13 @@ pub async fn set_watched(app: &AppState, server_id: Option<&str>, keys: &[String
     let server = servers::server_for(app, server_id).await?;
     // The earlier state is best effort: failing to read it must not stop the change.
     let before = leaf_states(&server, keys).await.ok();
+    let mut failed = None;
     for key in keys {
-        if watched { server.scrobble(key).await? } else { server.unscrobble(key).await? }
+        let r = if watched { server.scrobble(key).await } else { server.unscrobble(key).await };
+        if let Err(e) = r {
+            failed = Some(e);
+            break;
+        }
     }
     let undo = before.and_then(|(found, leaves)| {
         let restore = changing(leaves, watched);
@@ -233,6 +239,15 @@ pub async fn set_watched(app: &AppState, server_id: Option<&str>, keys: &[String
         if keys.len() == 1 { format!("Marked as {}", if watched { "watched" } else { "unwatched" }) } else { format!("Marked {} items {}", keys.len(), if watched { "watched" } else { "unwatched" }) }
     });
     let id = undo.and_then(|(label, action)| record(app, scope.as_deref(), label, action));
+    if let Some(e) = failed {
+        // Part of a batch may already have changed. Restoring the earlier state is
+        // harmless for the items that did not, so undo still covers the whole batch.
+        if let Some(id) = id {
+            app.toast_undo(format!("Some items could not be marked {}", if watched { "watched" } else { "unwatched" }), id);
+        }
+        app.bump_with(Changes::everything());
+        return Err(e.into());
+    }
     announce(app, text, id);
     app.bump_with(Changes::everything());
     Ok(())
@@ -361,7 +376,7 @@ pub fn calls_for(restore: &[WatchState]) -> Vec<Call> {
     let mut out = Vec::new();
     for s in restore {
         out.push(if s.watched { Call::Scrobble(s.rating_key.clone()) } else { Call::Unscrobble(s.rating_key.clone()) });
-        if !s.watched && s.offset > 0 {
+        if s.offset > 0 {
             out.push(Call::Progress(s.rating_key.clone(), s.offset));
         }
     }
@@ -510,6 +525,10 @@ mod tests {
         let items = || vec![item("unwatched", 0, 0), item("partial", 0, 30_000), item("watched", 2, 0)];
         let marked_watched = changing(items(), true);
         assert_eq!(marked_watched.iter().map(|s| s.rating_key.as_str()).collect::<Vec<_>>(), ["unwatched", "partial"]);
+        // A watched item being re-watched loses its resume position too.
+        let rewatch = changing(vec![item("again", 1, 12_000)], true);
+        assert_eq!(rewatch.len(), 1);
+        assert_eq!(calls_for(&rewatch), [Call::Scrobble("again".into()), Call::Progress("again".into(), 12_000)]);
         // The resume position of the partly watched one is kept so undo can put it back.
         assert_eq!(marked_watched[1].offset, 30_000);
         let marked_unwatched = changing(items(), false);

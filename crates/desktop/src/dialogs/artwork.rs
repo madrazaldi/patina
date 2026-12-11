@@ -147,7 +147,7 @@ impl Render for ArtworkDialog {
                     .gap_x_3()
                     .gap_y_4()
                     .max_h(px(440.))
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().restrict_scroll_to_axis()
                     .p_0p5()
                     .children(l.iter().enumerate().map(|(i, c)| {
                         let url = c.url.clone();

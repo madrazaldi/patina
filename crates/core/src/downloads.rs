@@ -1,6 +1,8 @@
 //! Durable downloads shared by both front ends. A process lease owns the worker;
 //! manifest transactions coordinate pause, remove and progress across processes.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,40 @@ pub struct Download {
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Bytes received by this process's transfers since their last save to the manifest. Shown at
+/// once, saved every few seconds, so a transfer doesn't rewrite and sync the file twice a second.
+static PROGRESS: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+/// How often a running transfer saves its byte count for other processes.
+const SAVE_PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+fn set_progress(id: &str, received: Option<i64>) {
+    let mut map = PROGRESS.lock().unwrap();
+    let map = map.get_or_insert_with(HashMap::new);
+    match received {
+        Some(n) => {
+            map.insert(id.to_string(), n);
+        }
+        None => {
+            map.remove(id);
+        }
+    }
+}
+
+/// Clears a busy flag when dropped, also when the task holding it panics.
+struct Busy(&'static AtomicBool);
+
+impl Busy {
+    /// The flag, unless it was already set.
+    fn claim(flag: &'static AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Busy(flag))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 fn manifest() -> PathBuf {
     config::config_dir().join("downloads.json")
 }
@@ -62,10 +98,18 @@ fn update<R>(f: impl FnOnce(&mut Vec<Download>) -> R) -> Result<R> {
 }
 
 pub fn list() -> Vec<Download> {
-    storage::read_json(&manifest()).unwrap_or_else(|e| {
+    let mut list: Vec<Download> = storage::read_json(&manifest()).unwrap_or_else(|e| {
         tracing::error!("downloads: {e:#}");
         Vec::new()
-    })
+    });
+    if let Some(progress) = PROGRESS.lock().unwrap().as_ref() {
+        for d in list.iter_mut().filter(|d| d.state == State::Downloading) {
+            if let Some(&n) = progress.get(&d.id) {
+                d.received = d.received.max(n);
+            }
+        }
+    }
+    list
 }
 fn entry(id: &str) -> Option<Download> {
     list().into_iter().find(|d| d.id == id)
@@ -145,6 +189,36 @@ pub(crate) fn assign(changes: &[(String, Option<String>)]) -> Result<()> {
     })
 }
 
+/// Remove several downloads with one manifest write.
+pub fn remove_many(app: &AppState, ids: &[String]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let result = update(|list| {
+        let mut gone = Vec::new();
+        list.retain(|d| {
+            let drop = ids.contains(&d.id);
+            if drop {
+                gone.push(d.clone());
+            }
+            !drop
+        });
+        gone
+    });
+    let removed = match result {
+        Ok(gone) => {
+            gone.iter().for_each(cleanup);
+            gone.len()
+        }
+        Err(e) => {
+            app.error(format!("Could not remove downloads: {e:#}"));
+            0
+        }
+    };
+    emit(app);
+    removed
+}
+
 pub fn remove(app: &AppState, id: &str) {
     let result = update(|list| list.iter().position(|d| d.id == id).map(|i| list.remove(i)));
     match result {
@@ -188,15 +262,13 @@ pub fn files(ids: &[String]) -> Vec<Download> {
 }
 
 pub fn resume(app: &AppState) {
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    let Some(busy) = Busy::claim(&RUNNING) else { return };
     let app = app.clone();
     app.clone().spawn(async move {
+        let _busy = busy;
         if let Err(e) = worker(&app).await {
             app.error(format!("Downloads: {e:#}"));
         }
-        RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -227,6 +299,7 @@ async fn worker(app: &AppState) -> Result<()> {
         let mut result = Ok(false);
         for attempt in 0..3 {
             result = fetch(app, &session.server, &d.id).await;
+            set_progress(&d.id, None);
             if result.is_ok() || !is_active(&d.id) || !result.as_ref().err().is_some_and(retryable) {
                 break;
             }
@@ -272,8 +345,18 @@ fn clean(name: &str) -> String {
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { ' ' } else { c })
         .collect();
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let s = s.trim_matches('.').to_string();
-    if s.is_empty() { "Untitled".into() } else { s }
+    let s = s.trim_matches('.').trim().to_string();
+    if s.is_empty() {
+        return "Untitled".into();
+    }
+    // Windows reserves these device names, with or without an extension, in any folder.
+    let stem = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved { format!("{s}_") } else { s }
 }
 
 fn target(dir: &Path, item: &Metadata, ext: &str) -> PathBuf {
@@ -384,11 +467,13 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     let mut stream = resp.bytes_stream();
     let mut received = offset;
     let mut last = Instant::now();
+    let mut last_saved = Instant::now();
     let mut last_chunk = Instant::now();
     let mut last_control = Instant::now() - Duration::from_secs(1);
     loop {
         ensure!(last_chunk.elapsed() < Duration::from_secs(60), "The download stalled. Resume to try again.");
-        let check_control = last_control.elapsed() >= Duration::from_millis(250);
+        // Pause and remove can come from another process, so the manifest is the signal.
+        let check_control = last_control.elapsed() >= Duration::from_secs(1);
         if check_control {
             last_control = Instant::now();
         }
@@ -412,11 +497,15 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
         received += chunk.len() as u64;
         if last.elapsed() >= Duration::from_millis(500) {
             last = Instant::now();
-            update(|list| {
-                if let Some(d) = list.iter_mut().find(|d| d.id == id) {
-                    d.received = received as i64;
-                }
-            })?;
+            set_progress(id, Some(received as i64));
+            if last_saved.elapsed() >= SAVE_PROGRESS_EVERY {
+                last_saved = Instant::now();
+                update(|list| {
+                    if let Some(d) = list.iter_mut().find(|d| d.id == id) {
+                        d.received = received as i64;
+                    }
+                })?;
+            }
             emit(app);
         }
     }
@@ -428,7 +517,8 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     if !is_active(id) {
         return Ok(false);
     }
-    tokio::fs::rename(&partial, &path).await?;
+    // A plain rename while the manifest lock is held: no await with the lock taken.
+    std::fs::rename(&partial, &path)?;
     let mut list: Vec<Download> = storage::read_json(&manifest())?;
     if let Some(d) = list.iter_mut().find(|d| d.id == id) {
         d.received = received as i64;
@@ -442,6 +532,31 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_names_avoid_windows_device_names() {
+        assert_eq!(clean("CON"), "CON_");
+        assert_eq!(clean("nul.txt"), "nul.txt_");
+        assert_eq!(clean("COM1"), "COM1_");
+        assert_eq!(clean("COM0"), "COM0");
+        assert_eq!(clean("Console"), "Console");
+        assert_eq!(clean("a/b: c?"), "a b c");
+        assert_eq!(clean(" ... "), "Untitled");
+    }
+
+    #[test]
+    fn busy_flag_is_released_on_drop_and_on_panic() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let busy = Busy::claim(&FLAG).unwrap();
+        assert!(Busy::claim(&FLAG).is_none());
+        drop(busy);
+        let caught = std::panic::catch_unwind(|| {
+            let _busy = Busy::claim(&FLAG).unwrap();
+            panic!("worker failed");
+        });
+        assert!(caught.is_err());
+        assert!(Busy::claim(&FLAG).is_some());
+    }
+
     #[test]
     fn ranges_never_append_a_full_or_misaligned_response() {
         assert_eq!(response_offset(200, None, 500).unwrap(), (0, None));

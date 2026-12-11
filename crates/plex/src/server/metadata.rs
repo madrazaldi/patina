@@ -102,7 +102,8 @@ impl PlexServer {
             .try_collect()
             .await?;
         // Keep allLeaves order even if the batch endpoint reorders.
-        items.sort_by_key(|m| keys.iter().position(|k| k == m.rating_key()));
+        let order: std::collections::HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+        items.sort_by_key(|m| order.get(m.rating_key()).copied());
         Ok(items)
     }
 
@@ -284,9 +285,10 @@ impl PlexServer {
             .set("language", language)
             .flag("hearingImpaired", hearing_impaired)
             .flag("forced", forced);
-        let v = self.raw(Method::GET, &format!("/library/metadata/{rating_key}/subtitles"), &p).await?;
+        let path = format!("/library/metadata/{rating_key}/subtitles");
+        let v = self.raw(Method::GET, &path, &p).await?;
         let list = v.pointer("/MediaContainer/Stream").cloned().unwrap_or_default();
-        Ok(serde_json::from_value(list).unwrap_or_default())
+        crate::client::decode_list(&path, list)
     }
 
     /// Download an online subtitle found with [`Self::search_subtitles`].

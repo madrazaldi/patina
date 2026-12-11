@@ -258,13 +258,13 @@ impl Settings {
                 }
             }));
         }
-        subs.push(cx.subscribe_in(&pin, window, |this: &mut Self, state, e: &InputEvent, window, cx| {
-            if matches!(e, InputEvent::PressEnter { .. })
-                && let Some(u) = this.pin_for.take()
-            {
-                let code = state.read(cx).value().to_string();
+        subs.push(cx.subscribe_in(&pin, window, |_: &mut Self, _, e: &InputEvent, window, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                let me = cx.entity().downgrade();
                 window.close_dialog(cx);
-                Self::switch_to(&u, Some(code), cx);
+                cx.defer(move |cx| {
+                    Self::submit_pin(&me, cx);
+                });
             }
         }));
         subs.push(cx.subscribe(&poster, |_, _, e: &SliderEvent, cx| {
@@ -590,49 +590,61 @@ impl Settings {
 
     fn switch_to(user: &HomeUser, pin: Option<String>, cx: &mut App) {
         let Some(uuid) = user.uuid.clone() else { return };
-        nav::nav(cx).update(cx, |n, cx| n.reset(cx));
+        // Pages go once the switch succeeds (the store announces the new scope);
+        // a wrong PIN or a failed switch leaves the user where they were.
         let app = core(cx);
         store::act(cx, async move { session::switch_user(&app, &uuid, pin.as_deref()).await }, None, false);
     }
 
+    /// Switch to the user waiting for a PIN, once: Enter, OK and the Switch button
+    /// all end here, and only the first of them does anything.
+    fn submit_pin(this: &WeakEntity<Self>, cx: &mut App) -> bool {
+        let Some((user, code)) = this.update(cx, |s, cx| s.pin_for.take().map(|u| (u, s.pin.read(cx).value().to_string()))).ok().flatten() else {
+            return false;
+        };
+        Self::switch_to(&user, Some(code), cx);
+        true
+    }
+
     fn ask_pin(&mut self, user: HomeUser, window: &mut Window, cx: &mut Context<Self>) {
         let pin = self.pin.clone();
-        pin.update(cx, |i, cx| {
-            i.set_value("", window, cx);
-            i.focus(window, cx);
-        });
+        pin.update(cx, |i, cx| i.set_value("", window, cx));
         let name = user.title.clone().or_else(|| user.username.clone()).unwrap_or_default();
-        self.pin_for = Some(user.clone());
-        let user = Rc::new(user);
+        self.pin_for = Some(user);
+        let me = cx.entity().downgrade();
+        let input = pin.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let (u1, u2, p1, p2) = (user.clone(), user.clone(), pin.clone(), pin.clone());
+            let (ok, switch, cancel) = (me.clone(), me.clone(), me.clone());
             dialog
                 .title("Enter PIN")
                 .w(px(360.))
                 .on_ok(move |_, _, cx| {
-                    let code = p1.read(cx).value().to_string();
-                    Self::switch_to(&u1, Some(code), cx);
+                    Self::submit_pin(&ok, cx);
                     true
                 })
                 .child(
                     v_flex()
                         .gap_4()
                         .child(div().text_sm().text_color(cx.theme().muted_foreground).child(format!("{name}'s profile is protected.")))
-                        .child(Input::new(&pin).large().text_center()),
+                        .child(Input::new(&input).large().text_center()),
                 )
                 .footer(
                     h_flex()
                         .w_full()
                         .justify_end()
                         .gap_2()
-                        .child(Button::new("pin-cancel").ghost().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("pin-switch").primary().label("Switch").on_click(move |_, window, cx| {
-                            let code = p2.read(cx).value().to_string();
+                        .child(Button::new("pin-cancel").ghost().label("Cancel").on_click(move |_, window, cx| {
+                            cancel.update(cx, |s, _| s.pin_for = None).ok();
                             window.close_dialog(cx);
-                            Self::switch_to(&u2, Some(code), cx);
+                        }))
+                        .child(Button::new("pin-switch").primary().label("Switch").on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            Self::submit_pin(&switch, cx);
                         })),
                 )
         });
+        // Focus once the dialog is up, so its focus handling does not take it back.
+        pin.update(cx, |i, cx| i.focus(window, cx));
     }
 
     // Rendering ------------------------------------------------------------------
@@ -740,7 +752,7 @@ impl Settings {
                 ),
                 cx,
             ))
-            .child(row(false, "System media controls", Some("Show what's playing in the OS media controls and respond to media keys.".into()), None, Some(switch("media_controls", p.media_controls, |p, v| p.media_controls = v)), cx))
+            .child(row(false, "System media controls", Some("Let mpv show what's playing in the OS media controls (Now Playing, MPRIS) and answer media keys and headphone buttons.".into()), None, Some(switch("media_controls", p.media_controls, |p, v| p.media_controls = v)), cx))
             .child(row(false, "Discord Rich Presence", Some("Show what you're watching or listening to on your Discord profile.".into()), None, Some(switch("discord", p.discord, |p, v| p.discord = v)), cx))
             .when(p.discord, |c| {
                 c.child(row(

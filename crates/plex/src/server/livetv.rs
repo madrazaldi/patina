@@ -28,7 +28,7 @@ impl PlexServer {
 
     /// Start watching a channel. The response describes the new live session.
     pub async fn tune(&self, dvr_id: &str, channel: &str) -> Result<Value> {
-        let path = format!("/livetv/dvrs/{dvr_id}/channels/{}/tune", urlencode(channel));
+        let path = format!("/livetv/dvrs/{}/channels/{}/tune", segment(dvr_id), segment(channel));
         self.raw(Method::POST, &path, &Params::new().set("autoPreview", 1)).await
     }
 
@@ -53,10 +53,30 @@ impl PlexServer {
     }
 
     pub async fn delete_subscription(&self, id: &str) -> Result<()> {
-        self.delete(&format!("/media/subscriptions/{id}"), &Params::new()).await
+        self.delete(&format!("/media/subscriptions/{}", segment(id)), &Params::new()).await
     }
 }
 
-fn urlencode(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+/// Percent-encode one path segment. Form encoding would turn spaces into
+/// `+`, which a path keeps as a literal plus.
+fn segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn segment_encodes_for_paths() {
+        assert_eq!(super::segment("5.1 HD"), "5.1%20HD");
+        assert_eq!(super::segment("a+b/c"), "a%2Bb%2Fc");
+        assert_eq!(super::segment("ä"), "%C3%A4");
+    }
 }

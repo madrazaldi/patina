@@ -98,7 +98,7 @@ impl Render for PlaylistDialog {
             Load::Ready(l) => v_flex()
                 .id("playlists")
                 .max_h(px(300.))
-                .overflow_y_scroll()
+                .overflow_y_scroll().restrict_scroll_to_axis()
                 .gap_1()
                 .children(l.iter().enumerate().map(|(i, p)| {
                     let id = p.rating_key().to_string();

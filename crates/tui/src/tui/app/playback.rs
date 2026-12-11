@@ -172,12 +172,23 @@ impl App {
             return;
         };
         let server = self.server();
+        let tx = self.tx.clone();
         self.spawn_op(Refresh::Nothing, async move {
             let server = server?;
             let full = server.metadata(&key, MetadataOptions::default()).await.map_err(err)?.ok_or("Item not found")?;
             let part = full.media.first().and_then(|m| m.parts.first()).and_then(|p| p.key.clone()).ok_or("no media file")?;
-            let url = server.part_url(&part, false).map_err(err)?;
-            copy_to_clipboard(url.as_str()).map_err(err)?;
+            let url = server.part_url(&part, false).map_err(err)?.to_string();
+            // The clipboard tools run as child processes: keep them off the async workers.
+            let copied = tokio::task::spawn_blocking({
+                let url = url.clone();
+                move || copy_with_tool(&url)
+            })
+            .await
+            .unwrap_or(false);
+            if !copied {
+                // OSC 52 goes through the UI loop, so it never lands in the middle of a frame.
+                let _ = tx.send(Msg::Osc52(url));
+            }
             Ok(Some("Stream URL copied (it contains your token)".into()))
         });
     }
@@ -250,9 +261,9 @@ fn which(binary: &str) -> bool {
     std::env::split_paths(&path).any(|dir| dir.join(binary).is_file())
 }
 
-/// Copy via the platform clipboard tool, falling back to OSC 52 (which
-/// most modern terminals, including over SSH, understand).
-fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
+/// Copy via the platform clipboard tool. Returns false when none worked, and the caller
+/// falls back to OSC 52 (which most modern terminals, including over SSH, understand).
+fn copy_with_tool(text: &str) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let tools: &[(&str, &[&str])] = &[
@@ -267,15 +278,25 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
             continue;
         }
         if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(text.as_bytes())?;
+            if let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(text.as_bytes()).is_err()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
             }
             if child.wait().map(|s| s.success()).unwrap_or(false) {
-                return Ok(());
+                return true;
             }
         }
     }
+    false
+}
+
+/// Copy with an OSC 52 escape. Called from the UI loop, between frames.
+pub fn copy_osc52(text: &str) -> std::io::Result<()> {
     use base64::Engine;
+    use std::io::Write;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     let mut out = std::io::stdout();
     write!(out, "\x1b]52;c;{encoded}\x07")?;

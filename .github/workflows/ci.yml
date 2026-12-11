@@ -65,6 +65,19 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
 
+  # The iOS app's backend package. It builds and tests on macOS with no simulator.
+  # Informational for now: it is not one of the jobs that CI OK waits on.
+  ios:
+    name: iOS package (PatinaKit)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Swift test
+        working-directory: ios/PatinaKit
+        run: swift test
+
   # Single required check for branch protection.
   ok:
     name: CI OK

@@ -240,7 +240,7 @@ impl Render for SeerrTitle {
         div()
             .id("seerr-title")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().restrict_scroll_to_axis()
             .child(
                 div()
                     .relative()

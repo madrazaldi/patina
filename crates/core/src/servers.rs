@@ -16,6 +16,14 @@ const REUSE: Duration = Duration::from_secs(15 * 60);
 
 type Key = (String, String);
 static CONNECTIONS: LazyLock<Mutex<HashMap<Key, (Instant, PlexServer)>>> = LazyLock::new(Default::default);
+/// One connection attempt per server at a time; later callers wait for it and reuse it.
+static CONNECTING: LazyLock<Mutex<HashMap<Key, std::sync::Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Forget every connection (sign-out, another user): they hold the previous user's tokens.
+pub fn clear() {
+    CONNECTIONS.lock().unwrap().clear();
+    CONNECTING.lock().unwrap().clear();
+}
 
 /// Whether `id` names the session's own server (or nothing at all).
 pub fn is_current(app: &AppState, id: Option<&str>) -> bool {
@@ -36,9 +44,14 @@ pub async fn server_for(app: &AppState, id: Option<&str>) -> Result<PlexServer> 
     let session = app.session().ok_or_else(|| anyhow!("Not connected to a server."))?;
     let account = crate::offline::account(&session);
     let key = (account, id.to_string());
-    if let Some((at, server)) = CONNECTIONS.lock().unwrap().get(&key).cloned()
-        && at.elapsed() < REUSE
-    {
+    let reuse = |key: &Key| CONNECTIONS.lock().unwrap().get(key).filter(|(at, _)| at.elapsed() < REUSE).map(|(_, s)| s.clone());
+    if let Some(server) = reuse(&key) {
+        return Ok(server);
+    }
+    let gate = CONNECTING.lock().unwrap().entry(key.clone()).or_default().clone();
+    let _connecting = gate.lock().await;
+    // Connected while this call waited for another one.
+    if let Some(server) = reuse(&key) {
         return Ok(server);
     }
     let tv = session.tv.clone().ok_or_else(|| anyhow!("Other servers need a plex.tv sign-in."))?;
@@ -96,10 +109,5 @@ pub async fn image(app: &AppState, id: &str, source: &str, w: u32, h: u32) -> Op
         return None;
     }
     let server = server_for(app, Some(id)).await.ok()?;
-    let (bytes, ctype) = server.image(source, w, h).await.ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let ctype = ctype.filter(|c| c.starts_with("image/")).unwrap_or_else(|| "image/jpeg".to_string());
-    Some((bytes, ctype))
+    crate::images::fetch_on(Some(server), source, w, h).await
 }

@@ -818,7 +818,7 @@ pub fn settings(s: &Settings, probe: Option<&Result<String, String>>, session: O
             SettingKey::MediaControls,
             "System media controls",
             p.media_controls,
-            "Show what's playing in the OS media controls and respond to media keys. Used by the desktop app; the terminal client doesn't show OS media controls.",
+            "Let mpv show what's playing in the OS media controls (Now Playing, MPRIS) and answer media keys and headphone buttons.",
         ),
         flag(SettingKey::Discord, "Discord Rich Presence", p.discord, "Show what you're watching or listening to on your Discord profile."),
     ];

@@ -12,6 +12,8 @@ use crate::fetch::watchlist_items;
 use crate::item::Item;
 
 const PAGE_SIZE: usize = 500;
+/// Most entries read from one listing, as on the desktop.
+const MAX_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
@@ -421,12 +423,13 @@ async fn paged(
         let (items, total) = fetch_page(server, path, start, PAGE_SIZE).await?;
         let n = items.len();
         start += n;
-        let finished = n == 0 || total.map_or(n < PAGE_SIZE, |t| start >= t);
+        let finished = n == 0 || start >= MAX_ENTRIES || total.map_or(n < PAGE_SIZE, |t| start >= t);
         if progressive && !finished {
             page(items.clone(), start > n, total);
         }
         all.extend(items);
         if finished {
+            all.truncate(MAX_ENTRIES);
             return Ok(all);
         }
     }

@@ -53,7 +53,12 @@ pub async fn sign_in(app: &AppState, token: String) -> Result<()> {
         }
         Err(e) => return Err(e).context("reaching plex.tv"),
     };
-    app.update_settings(|s| s.auth.token = Some(token));
+    app.update_settings(|s| {
+        s.auth.token = Some(token);
+        // A plex.tv sign-in replaces a server added by address; restoring must not go back to it.
+        s.server.manual_url = None;
+        s.server.manual_token = None;
+    });
     let servers = tv.servers().await.context("listing servers")?;
     if servers.is_empty() {
         return Err(anyhow!("No Plex Media Servers are available to {}.", user.display_name()));
@@ -193,6 +198,7 @@ pub async fn switch_user(app: &AppState, uuid: &str, pin: Option<&str>) -> Resul
     app.update_settings(|s| s.auth.account_id = user.uuid.clone().or_else(|| Some(crate::offline::digest(&token))));
     // The previous user's listener must not outlive their session, even if signing in as the new one fails.
     crate::live::stop(app);
+    forget_account();
     app.set_session(None, Vec::new());
     run(app, sign_in(app, token)).await;
     Ok(())
@@ -207,9 +213,17 @@ pub fn sign_out(app: &AppState) {
         s.server = Default::default();
     });
     images::set_server(None);
+    forget_account();
     *app.pending.lock().unwrap() = None;
     app.set_session(None, Vec::new());
     app.set_stage(Stage::Login);
+}
+
+/// Drop what the previous user's tokens opened: Seerr's session and connections to their
+/// other servers.
+fn forget_account() {
+    crate::seerr::reset();
+    crate::servers::clear();
 }
 
 pub struct NewPin {

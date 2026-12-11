@@ -21,6 +21,7 @@ import re
 import sys
 import time
 import zlib
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -33,6 +34,12 @@ SEED = 0
 SEARCH_DELAY = 0
 # Servers a mocked plex.tv (/api/v2/resources) reports: [(port, name, machine id)].
 SERVERS = []
+
+
+@lru_cache(maxsize=None)
+def media_size(name):
+    """Size of a file in the media folder; listings ask for it once per item, so stat it once."""
+    return os.path.getsize(os.path.join(MEDIA, name))
 MEDIA = "."
 EVENTS = []
 DOWNLOAD_DELAY = 0
@@ -103,7 +110,7 @@ def media_for(rk):
         "videoResolution": "1080" if hd else "720",
         "container": "mkv", "videoFrameRate": "24p",
         "Part": [{"id": part_id, "key": f"/library/parts/{part_id}/1700000000/file.mkv", "duration": 180000,
-                  "file": f"/media/movies/{rk}.mkv", "size": os.path.getsize(os.path.join(MEDIA, "movie.mkv")) * (4 if hd else 1),
+                  "file": f"/media/movies/{rk}.mkv", "size": media_size("movie.mkv") * (4 if hd else 1),
                   "container": "mkv", "Stream": stream_list(part_id)}],
     }]
 

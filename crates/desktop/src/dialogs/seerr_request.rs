@@ -226,7 +226,7 @@ impl Render for SeerrRequest {
                         .id("seerr-seasons")
                         .mt_4()
                         .max_h(px(320.))
-                        .overflow_y_scroll()
+                        .overflow_y_scroll().restrict_scroll_to_axis()
                         .child(widgets::list_row(true, cx).child(Checkbox::new("all-seasons").label("All seasons").checked(all).disabled(busy).on_click(cx.listener(move |v, on: &bool, _, cx| {
                             v.picked = if *on { numbers.clone() } else { Vec::new() };
                             cx.notify();

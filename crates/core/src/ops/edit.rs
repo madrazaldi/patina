@@ -33,12 +33,19 @@ pub async fn edit_metadata(app: &AppState, rating_key: &str, fields: &[(String, 
 
 /// Add an item to a collection, or to a new one called `title`.
 pub async fn add_to_collection(app: &AppState, rating_key: &str, collection: Option<&str>, title: Option<&str>) -> Result<()> {
+    add_many_to_collection(app, &[rating_key], collection, title).await
+}
+
+/// Adds several items of one library to an existing collection, or to a new one
+/// named `title` (created once, with all of them).
+pub async fn add_many_to_collection(app: &AppState, rating_keys: &[&str], collection: Option<&str>, title: Option<&str>) -> Result<()> {
+    let first = *rating_keys.first().ok_or_else(|| anyhow!("Nothing to add."))?;
     let server = app.server()?;
-    let uri = server.item_uri(&[rating_key]);
+    let uri = server.item_uri(rating_keys);
     match (collection, title) {
         (Some(id), _) => server.add_to_collection(id, &uri).await?,
         (None, Some(title)) => {
-            let item = server.metadata(rating_key, MetadataOptions::default()).await?.ok_or_else(|| anyhow!("Item not found."))?;
+            let item = server.metadata(first, MetadataOptions::default()).await?.ok_or_else(|| anyhow!("Item not found."))?;
             let section = item.library_section_id.ok_or_else(|| anyhow!("The item is not in a library."))?;
             let kind = MediaType::from_name(item.kind()).map(MediaType::id).unwrap_or(1);
             server.create_collection(&section.to_string(), title, kind, Some(&uri), false).await?;

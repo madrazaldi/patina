@@ -196,7 +196,7 @@ impl Bar {
             seek_gen: 0,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_bounds: Rc::new(Cell::new(Bounds::default())),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             queue: cx.new(|_| QueuePanel::new()),
             lyrics: cx.new(LyricsPanel::new),
             player: cx.new(|cx| PlayerPanel::new(window, cx)),
@@ -362,7 +362,7 @@ impl Bar {
                     .rounded(px(4.))
                     .overflow_hidden()
                     .bg(theme.muted)
-                    .children(art_of(next.poster().or(next.thumb.as_deref()), 32., 32., None).map(|i| i.size_full().object_fit(ObjectFit::Cover))),
+                    .children(art_of(next.poster().or(next.thumb.as_deref()), 32., 32., next.server_id()).map(|i| i.size_full().object_fit(ObjectFit::Cover))),
             )
             .child(
                 v_flex()
@@ -404,7 +404,7 @@ impl Render for Bar {
             s.downloads.iter().find(|d| d.item.rating_key == np.item.rating_key && d.poster.is_some()).map(|d| art(ArtKey::download(d.id.clone())))
         } else {
             let src = if np.item.kind() == "episode" { np.item.thumb.as_deref() } else { np.item.poster() };
-            art_of(src, 60., 60., None)
+            art_of(src, 60., 60., np.item.server_id())
         };
         let next = queue.as_ref().and_then(|q| {
             let i = q.items.iter().position(|e| e.uid == np.uid)?;
@@ -750,41 +750,123 @@ fn moves(uids: &[u64], uid: u64, before: Option<u64>) -> bool {
     to != from && to != from + 1
 }
 
-/// The running play queue. Rows reorder by dragging.
+/// The running play queue. Rows reorder by dragging. Only the rows in view are
+/// built, so a queue of thousands costs the same as a short one.
 struct QueuePanel {
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     /// Whether the playing entry has been scrolled into view since the panel opened.
     placed: bool,
 }
 
 impl QueuePanel {
     fn new() -> Self {
-        Self { scroll: ScrollHandle::new(), placed: false }
+        Self { scroll: UniformListScrollHandle::new(), placed: false }
     }
 
-    fn drop_on(uids: Vec<u64>, before: Option<u64>) -> impl Fn(&DragEntry, &mut Window, &mut App) + 'static {
+    fn drop_on(uids: Rc<[u64]>, before: Option<u64>) -> impl Fn(&DragEntry, &mut Window, &mut App) + 'static {
         move |d, _, cx| {
             if moves(&uids, d.uid, before) {
                 edit(QueueCommand::Move { uid: d.uid, before }, cx);
             }
         }
     }
+
+    /// One queue row. `uids` is the queue's order, shared by every row's drop target.
+    fn row(i: usize, entry: &patina_core::state::QueueItem, current: Option<usize>, uids: &Rc<[u64]>, tint: Hsla, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let (t, sub) = format::playing_lines(&entry.item);
+        let playing = Some(i) == current;
+        let past = current.is_some_and(|c| i < c);
+        let uid = entry.uid;
+        let square = format::shape_for(&entry.item) == format::Shape::Square;
+        let drag = DragEntry { uid, title: t.clone().into() };
+        h_flex()
+            .id(("q-row", uid as usize))
+            .group("q-row")
+            .h(px(QUEUE_ROW))
+            .flex_none()
+            .gap_3()
+            .pl_2()
+            .pr(px(6.))
+            .rounded(px(6.))
+            .when(past, |d| d.opacity(0.45))
+            .when(playing, |d| d.bg(theme.muted))
+            .when(!playing, |d| d.cursor_pointer().hover(|s| s.bg(theme.muted.opacity(0.6))))
+            .on_click(move |_, _, cx| {
+                if !playing {
+                    edit(QueueCommand::Jump { uid }, cx);
+                }
+            })
+            .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+            .drag_over::<DragEntry>(move |s, _, _, _| s.border_t_1().border_color(tint))
+            .on_drop(Self::drop_on(uids.clone(), Some(uid)))
+            .child(
+                div()
+                    .h_9()
+                    .w(px(if square { 36. } else { 24. }))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(theme.muted)
+                    .children(art_of(entry.item.poster().or(entry.item.thumb.as_deref()), 48., 48., entry.item.server_id()).map(|i| i.size_full().object_fit(ObjectFit::Cover))),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(12.5)).truncate().when(playing, |d| d.font_medium()).child(t))
+                    .child(div().text_xs().text_color(muted).truncate().child(sub)),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .text_xs()
+                    .text_color(muted)
+                    .when(playing, |d| d.child(div().pr_1p5().child(Icon::new(IconName::AudioLines).size_4().text_color(tint))))
+                    .when(!playing, |d| {
+                        d.when_some(entry.item.duration, |d, ms| d.child(if entry.item.kind() == "track" { format::clock(ms) } else { format::duration(ms) }))
+                            .child(
+                                div().opacity(0.).group_hover("q-row", |s| s.opacity(1.)).child(
+                                    Button::new(("q-remove", uid as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .tooltip("Remove from queue")
+                                        .text_color(muted)
+                                        // The row underneath jumps to the entry on click; removing must not.
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            edit(QueueCommand::Remove { uid }, cx);
+                                        }),
+                                ),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
 }
+
+/// Height of a queue row.
+const QUEUE_ROW: f32 = 48.;
 
 impl Render for QueuePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let s = store(cx).read(cx);
         let tint = s.tint();
-        let Some(queue): Option<QueueView> = s.queue.clone() else { return div().into_any_element() };
+        let Some(queue): Option<&QueueView> = s.queue.as_ref() else { return div().into_any_element() };
+        let count = queue.items.len();
         let current = queue.items.iter().position(|q| Some(q.uid) == queue.current);
-        let upcoming = current.map_or(queue.items.len(), |c| queue.items.len() - c - 1);
-        if !self.placed && !queue.items.is_empty() {
+        let upcoming = current.map_or(count, |c| count - c - 1);
+        if !self.placed && count > 0 {
             // Open with the playing entry near the top, one earlier entry above it.
-            self.scroll.scroll_to_top_of_item(current.unwrap_or(0).saturating_sub(1));
+            self.scroll.scroll_to_item(current.unwrap_or(0).saturating_sub(1), ScrollStrategy::Top);
             self.placed = true;
         }
-        let uids: Vec<u64> = queue.items.iter().map(|q| q.uid).collect();
+        let uids: Rc<[u64]> = queue.items.iter().map(|q| q.uid).collect();
         let muted = theme.muted_foreground;
         let (shuffled, stop_after) = (queue.shuffled, queue.stop_after);
 
@@ -825,97 +907,34 @@ impl Render for QueuePanel {
                     .on_click(move |_, _, cx| edit(QueueCommand::StopAfter { on: !stop_after }, cx)),
             );
 
-        let rows = queue.items.iter().enumerate().map(|(i, entry)| {
-            let (t, sub) = format::playing_lines(&entry.item);
-            let playing = Some(i) == current;
-            let past = current.is_some_and(|c| i < c);
-            let uid = entry.uid;
-            let square = format::shape_for(&entry.item) == format::Shape::Square;
-            let drag = DragEntry { uid, title: t.clone().into() };
-            h_flex()
-                .id(("q-row", uid as usize))
-                .group("q-row")
-                .h(px(48.))
-                .flex_none()
-                .gap_3()
-                .pl_2()
-                .pr(px(6.))
-                .rounded(px(6.))
-                .when(past, |d| d.opacity(0.45))
-                .when(playing, |d| d.bg(theme.muted))
-                .when(!playing, |d| d.cursor_pointer().hover(|s| s.bg(theme.muted.opacity(0.6))))
-                .on_click(move |_, _, cx| {
-                    if !playing {
-                        edit(QueueCommand::Jump { uid }, cx);
-                    }
-                })
-                .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-                .drag_over::<DragEntry>(move |s, _, _, _| s.border_t_1().border_color(tint))
-                .on_drop(Self::drop_on(uids.clone(), Some(uid)))
-                .child(
-                    div()
-                        .h_9()
-                        .w(px(if square { 36. } else { 24. }))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .overflow_hidden()
-                        .bg(theme.muted)
-                        .children(art_of(entry.item.poster().or(entry.item.thumb.as_deref()), 48., 48., None).map(|i| i.size_full().object_fit(ObjectFit::Cover))),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_size(px(12.5)).truncate().when(playing, |d| d.font_medium()).child(t))
-                        .child(div().text_xs().text_color(muted).truncate().child(sub)),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_0p5()
-                        .text_xs()
-                        .text_color(muted)
-                        .when(playing, |d| d.child(div().pr_1p5().child(Icon::new(IconName::AudioLines).size_4().text_color(tint))))
-                        .when(!playing, |d| {
-                            d.when_some(entry.item.duration, |d, ms| d.child(if entry.item.kind() == "track" { format::clock(ms) } else { format::duration(ms) }))
-                                .child(
-                                    div().opacity(0.).group_hover("q-row", |s| s.opacity(1.)).child(
-                                        Button::new(("q-remove", uid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::X)
-                                            .tooltip("Remove from queue")
-                                            .text_color(muted)
-                                            .on_click(move |_, _, cx| edit(QueueCommand::Remove { uid }, cx)),
-                                    ),
-                                )
-                        }),
-                )
-        });
+        let row_uids = uids.clone();
+        let list = uniform_list("queue-list", count, move |range, _, cx| {
+            let s = store(cx).read(cx);
+            let Some(queue) = s.queue.as_ref() else { return Vec::new() };
+            let current = queue.items.iter().position(|q| Some(q.uid) == queue.current);
+            range.filter_map(|i| Some(Self::row(i, queue.items.get(i)?, current, &row_uids, tint, cx))).collect()
+        })
+        .track_scroll(&self.scroll)
+        .flex_1()
+        .min_h_0()
+        .px_1()
+        .pt_1();
 
         v_flex()
             .size_full()
             .min_h_0()
             .child(header)
+            .when(count == 0, |d| d.child(div().p_6().text_sm().text_center().text_color(muted).child("The queue is empty.")))
+            .when(count > 0, |d| d.child(list))
             .child(
-                v_flex()
-                    .id("queue-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .p_1()
-                    .children(rows)
-                    .when(queue.items.is_empty(), |d| d.child(div().p_6().text_sm().text_center().text_color(muted).child("The queue is empty.")))
-                    .child(
-                        div()
-                            .id("q-end")
-                            .flex_none()
-                            .h_4()
-                            .drag_over::<DragEntry>(move |s, _, _, _| s.border_t_1().border_color(tint))
-                            .on_drop(Self::drop_on(uids, None)),
-                    ),
+                div()
+                    .id("q-end")
+                    .flex_none()
+                    .h_4()
+                    .mx_1()
+                    .mb_1()
+                    .drag_over::<DragEntry>(move |s, _, _, _| s.border_t_1().border_color(tint))
+                    .on_drop(Self::drop_on(uids, None)),
             )
             .into_any_element()
     }
@@ -974,14 +993,19 @@ impl LyricsPanel {
         }
     }
 
-    fn load(&mut self, key: String, cx: &mut Context<Self>) {
+    /// Load the lyrics of `rating_key` on `server` (`None` for the connected one);
+    /// `key` names both, so a track from another server is never mixed up.
+    fn load(&mut self, key: String, rating_key: String, server: Option<String>, cx: &mut Context<Self>) {
         self.key = Some(key.clone());
         self.lyrics = Load::Loading;
         self.placed = None;
         let app = core(cx);
         cx.spawn(async move |this, cx| {
-            let k = key.clone();
-            let result = bg(async move { patina_core::lyrics::load(&app.server()?, &k).await }).await;
+            let result = bg(async move {
+                let server = patina_core::servers::server_for(&app, server.as_deref()).await?;
+                patina_core::lyrics::load(&server, &rating_key).await
+            })
+            .await;
             this.update(cx, |l, cx| {
                 if l.key.as_deref() == Some(key.as_str()) {
                     l.lyrics = Load::from_result(result);
@@ -1011,9 +1035,10 @@ impl Render for LyricsPanel {
         let theme = cx.theme().clone();
         self.rendered_at = Instant::now();
         let Some(np) = store(cx).read(cx).now_playing.clone() else { return div().into_any_element() };
-        let key = np.item.rating_key().to_string();
+        let server = np.item.server_id().map(str::to_string);
+        let key = format!("{}@{}", np.item.rating_key(), server.as_deref().unwrap_or(""));
         if self.key.as_deref() != Some(key.as_str()) {
-            self.load(key, cx);
+            self.load(key, np.item.rating_key().to_string(), server, cx);
         }
         if self.anchor.0 != np.position_ms || self.anchor.2 != np.paused {
             self.anchor = (np.position_ms, Instant::now(), np.paused);
@@ -1058,7 +1083,7 @@ impl Render for LyricsPanel {
                     .id("lyrics")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
                     .px(px(22.))
                     .when(l.synced, |d| d.py(pad))
@@ -1094,7 +1119,8 @@ impl Render for LyricsPanel {
 
 // The player panel ---------------------------------------------------------------
 
-const SPEEDS: [f64; 6] = [0.5, 0.75, 1., 1.25, 1.5, 2.];
+/// The README promises 0.25x to 4x, as the terminal client and mpv allow.
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
 const SLEEPS: [u32; 5] = [15, 30, 45, 60, 90];
 
 /// "12 min" or "40s" until the sleep timer ends.
@@ -1217,7 +1243,7 @@ impl Render for PlayerPanel {
         let separator = || div().flex_none().h_px().bg(theme.border);
         let chapters = (!ps.chapters.is_empty()).then(|| {
             v_flex().gap_2().child(heading("Chapters", cx)).child(
-                crate::widgets::keep_wheel(v_flex().id("chapters").overflow_y_scroll().track_scroll(&self.chapters), self.chapters.clone())
+                crate::widgets::keep_wheel(v_flex().id("chapters").overflow_y_scroll().restrict_scroll_to_axis().track_scroll(&self.chapters), self.chapters.clone())
                     .mx(px(-4.))
                     .max_h(px(144.))
                     .children(ps.chapters.iter().enumerate().map(|(i, c)| {
@@ -1283,7 +1309,7 @@ impl Render for PlayerPanel {
             .id("player-controls")
             .size_full()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_y_scroll().restrict_scroll_to_axis()
             .p_4()
             .gap_4()
             .child(controls)

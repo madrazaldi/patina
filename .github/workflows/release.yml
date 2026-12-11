@@ -20,8 +20,27 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Don't build a release from a commit whose tests fail.
+  test:
+    name: Test
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
+
+      - name: Test
+        run: cargo test --workspace --locked
+
   draft:
     name: Create draft release
+    needs: test
     runs-on: ubuntu-24.04
     outputs:
       release_id: ${{ steps.create.outputs.id }}
