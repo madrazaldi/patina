@@ -31,7 +31,12 @@ struct Command {
 
 /// Open the command palette.
 pub fn open(window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| Palette::new(window, cx));
+    open_group(None, window, cx);
+}
+
+/// The File menu reuses the same scoped entries and keyboard handling.
+pub fn open_group(group: Option<&'static str>, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| Palette::new(group, window, cx));
     let input = view.read(cx).input.clone();
     window.open_dialog(cx, move |dialog, _, _| dialog.w(px(600.)).p_0().close_button(false).child(view.clone()));
     window.defer(cx, move |window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
@@ -39,6 +44,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
 
 
 pub struct Palette {
+    group: Option<&'static str>,
     input: Entity<InputState>,
     active: usize,
     playlists: Vec<Metadata>,
@@ -47,8 +53,8 @@ pub struct Palette {
 }
 
 impl Palette {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or search…"));
+    fn new(group: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(group.unwrap_or("Type a command or search…")));
         let subs = vec![cx.subscribe_in(&input, window, |this, _, e: &InputEvent, _, cx| {
             if let InputEvent::Change = e {
                 // The highlight stays on the first match as the query changes.
@@ -57,6 +63,10 @@ impl Palette {
                 cx.notify();
             }
         })];
+        let palette = Self { group, input, active: 0, playlists: Vec::new(), scroll: ScrollHandle::new(), _subs: subs };
+        if group.is_some() {
+            return palette;
+        }
         let app = core(cx);
         let scope = store(cx).read(cx).scope();
         cx.spawn(async move |this, cx| {
@@ -72,7 +82,7 @@ impl Palette {
             }
         })
         .detach();
-        Self { input, active: 0, playlists: Vec::new(), scroll: ScrollHandle::new(), _subs: subs }
+        palette
     }
 
     fn commands(&self, cx: &App) -> Vec<Command> {
@@ -151,12 +161,7 @@ impl Palette {
             }
         }
 
-        let scope = s.scope();
-        for v in s.settings.ui.saved_views.iter().filter_map(|v| serde_json::from_value::<SavedView>(v.clone()).ok()) {
-            if v.scope != scope {
-                continue;
-            }
-            let Some(library) = s.sections.iter().find(|d| d.key.as_deref() == Some(v.library.as_str())) else { continue };
+        for (v, library) in saved_views(s) {
             let label = format!("{}: {}", library.title.clone().unwrap_or_default(), v.name);
             let id = format!("view:{}", v.id);
             cmd(id, label, "Saved views", "view filter", Some(IconName::Film), Rc::new(move |window, cx| open_view(&v, window, cx)));
@@ -218,11 +223,7 @@ impl Palette {
             "Settings",
             "reload reconnect retry",
             Some(IconName::RefreshCw),
-            Rc::new(|_, cx| {
-                store(cx).update(cx, |s, cx| s.refresh(cx));
-                let app = core(cx);
-                store::act(cx, async move { session::reload_sections(&app).await }, None, false);
-            }),
+            Rc::new(|_, cx| crate::shell::refresh(cx)),
         );
         out
     }
@@ -230,7 +231,10 @@ impl Palette {
     /// The matching commands, best first, then "Search for …" (what ⌘K did before the palette existed).
     fn options(&self, cx: &App) -> (Vec<Command>, bool) {
         let q = self.input.read(cx).value().trim().to_string();
-        let commands = self.commands(cx);
+        let mut commands = self.commands(cx);
+        if let Some(group) = self.group {
+            commands.retain(|c| c.group == group && c.id != "search-all");
+        }
         let mut results: Vec<Command> = if q.is_empty() {
             commands
         } else {
@@ -238,6 +242,9 @@ impl Palette {
             scored.sort_by(|a, b| b.1.total_cmp(&a.1));
             scored.into_iter().map(|(c, _)| c).collect()
         };
+        if self.group.is_some() {
+            return (results, !q.is_empty());
+        }
         let text = (!q.is_empty()).then(|| q.clone());
         results.push(Command {
             id: "search".into(),
@@ -272,7 +279,11 @@ impl Palette {
         let n = options.len();
         let command = k.modifiers.platform || k.modifiers.control;
         match k.key.as_str() {
-            "k" if command => window.close_dialog(cx),
+            "k" if command => {
+                cx.stop_propagation();
+                return window.close_dialog(cx);
+            }
+            _ if n == 0 => return,
             "down" => self.active = (self.active + 1) % n,
             "up" => self.active = (self.active + n - 1) % n,
             "pagedown" => self.active = (self.active + 8).min(n - 1),
@@ -291,6 +302,18 @@ impl Palette {
         let headings = if filtering { 0 } else { (1..=self.active).filter(|&i| options[i - 1].group != options[i].group).count() + 1 };
         self.scroll.scroll_to_item(self.active + headings);
     }
+}
+
+pub fn saved_views(s: &store::Store) -> impl Iterator<Item = (SavedView, &patina_plex::Directory)> {
+    let scope = s.scope();
+    s.settings.ui.saved_views.iter().filter_map(move |value| {
+        let v = serde_json::from_value::<SavedView>(value.clone()).ok()?;
+        if v.scope != scope {
+            return None;
+        }
+        let library = s.sections.iter().find(|d| d.key.as_deref() == Some(v.library.as_str()))?;
+        Some((v, library))
+    })
 }
 
 /// Open a library with a saved view applied.
@@ -331,6 +354,9 @@ impl Render for Palette {
         let (options, filtering) = self.options(cx);
         self.active = self.active.min(options.len().saturating_sub(1));
         let mut rows: Vec<AnyElement> = Vec::new();
+        if options.is_empty() {
+            rows.push(div().p_2().text_color(theme.muted_foreground).child("No matches").into_any_element());
+        }
         for (i, c) in options.iter().enumerate() {
             if !filtering && (i == 0 || options[i - 1].group != c.group) {
                 rows.push(div().px_2().py_1p5().when(i > 0, |d| d.mt_1()).text_xs().font_medium().text_color(theme.muted_foreground).child(c.group).into_any_element());

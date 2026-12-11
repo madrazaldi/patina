@@ -32,7 +32,7 @@ pub use bar::now_playing_bar;
 use {bar::*, lyrics::*, panel::*, queue::*};
 
 /// Send a remote-control command to the running player.
-fn send(c: Control, cx: &App) {
+pub fn send(c: Control, cx: &App) {
     let app = core(cx);
     let _guard = crate::core::runtime().enter();
     player::control(&app, c);
@@ -46,14 +46,14 @@ fn edit(c: QueueCommand, cx: &App) {
 }
 
 /// Change volume, speed, repeat, chapter or the sleep timer.
-fn tune(c: Tune, cx: &App) {
+pub fn tune(c: Tune, cx: &App) {
     let app = core(cx);
     let _guard = crate::core::runtime().enter();
     player::tune(&app, c);
 }
 
 /// Open the panel `p`, or close it when it is open.
-fn toggle(p: Panel, cx: &mut App) {
+pub fn toggle(p: Panel, cx: &mut App) {
     store(cx).update(cx, |s, cx| {
         s.panel = if s.panel == Some(p) { None } else { Some(p) };
         cx.notify();
