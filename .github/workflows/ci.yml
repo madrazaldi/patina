@@ -78,6 +78,20 @@ jobs:
         working-directory: ios/PatinaKit
         run: swift test
 
+  ios-app:
+    name: iOS app (simulator build)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build for the simulator
+        working-directory: ios
+        run: >
+          xcodebuild -project Patina.xcodeproj -scheme Patina
+          -destination 'generic/platform=iOS Simulator'
+          CODE_SIGNING_ALLOWED=NO build -quiet
+
   # Single required check for branch protection.
   ok:
     name: CI OK
