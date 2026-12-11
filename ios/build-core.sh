@@ -20,6 +20,11 @@ kit="$root/ios/PatinaKit"
 out="$kit/Frameworks"
 work="$root/target/ios-core"
 
+# Match the app and package minimums (iOS 18, macOS 15). Without these the iOS dylib links for
+# iOS 10 and misses symbols that aws-lc's objects need.
+export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-18.0}
+export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}
+
 rustup target add $targets >/dev/null
 for t in $targets; do
   cargo build -p patina-ffi --lib --locked --profile "$profile" --target "$t"

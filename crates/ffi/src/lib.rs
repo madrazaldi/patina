@@ -148,6 +148,21 @@ impl Core {
         }
     }
 
+    /// Run a command and wait for it on this thread: for the reads screens make while they
+    /// draw (settings, saved views, the undo stack), which don't touch the network.
+    pub fn call_sync(&self, method: String, args: String) -> Result<String, CoreError> {
+        let app = self.app.clone();
+        let host = self.host.clone();
+        let result = self.runtime.block_on(async move {
+            let args: Value = if args.trim().is_empty() { Value::Null } else { serde_json::from_str(&args)? };
+            let progress = move |id: u64, value: Value| {
+                host.event("progress".into(), serde_json::json!({ "id": id, "value": value }).to_string());
+            };
+            commands::dispatch(&app, &method, commands::Args::new(args), &progress).await
+        });
+        result.map(|v| v.to_string()).map_err(|e| CoreError::new(format!("{e:#}")))
+    }
+
     /// Artwork resized to fit `width`×`height` (a server path or a URL), through the disk
     /// cache; `server` is the machine id of another server of the account.
     pub async fn image(&self, source: String, width: u32, height: u32, server: Option<String>) -> Option<Vec<u8>> {
