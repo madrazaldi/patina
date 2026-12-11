@@ -141,35 +141,39 @@ pub struct Downloads {
     busy: bool,
     keep: HashMap<String, Entity<InputState>>,
     budget: Option<Entity<InputState>>,
-    /// Put the loaded values into the inputs on the next render.
-    sync_inputs: bool,
+    /// The page's window, to put loaded values into the inputs.
+    window: AnyWindowHandle,
     _subs: Vec<Subscription>,
 }
 
 impl Downloads {
-    pub fn new(offline: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(offline: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![cx.observe(&store(cx), |this: &mut Self, store, cx| {
             if store.read(cx).downloads_tick != this.seen {
                 this.load_smart(cx);
             }
             cx.notify();
         })];
-        let mut this = Self { offline, smart: None, seen: 0, busy: false, keep: HashMap::new(), budget: None, sync_inputs: false, _subs: subs };
+        let mut this = Self { offline, smart: None, seen: 0, busy: false, keep: HashMap::new(), budget: None, window: window.window_handle(), _subs: subs };
         this.load_smart(cx);
         this
     }
 
     fn load_smart(&mut self, cx: &mut Context<Self>) {
         self.seen = store(cx).read(cx).downloads_tick;
-        let app = core(cx);
+        let (app, handle) = (core(cx), self.window);
         cx.spawn(async move |this, cx| {
             let overview = blocking(move || smart::overview(&app)).await;
-            this.update(cx, |d, cx| {
-                d.smart = Some(overview);
-                d.sync_inputs = true;
-                cx.notify();
-            })
-            .ok();
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |d, cx| {
+                        d.sync_inputs(&overview, window, cx);
+                        d.smart = Some(overview);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .ok();
         })
         .detach();
     }
@@ -306,27 +310,27 @@ impl Downloads {
         input
     }
 
-    fn smart_card(&mut self, overview: &Overview, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        if self.sync_inputs {
-            self.sync_inputs = false;
-            for p in &overview.policies {
-                if let Some(input) = self.keep.get(&p.policy.id) {
-                    let (input, keep) = (input.clone(), p.policy.keep.to_string());
-                    if !input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).value() != keep {
-                        input.update(cx, |s, cx| s.set_value(keep, window, cx));
-                    }
-                }
-            }
-            if let Some(input) = self.budget.clone() {
-                let text = budget_text(overview.budget);
-                if !input.read(cx).focus_handle(cx).is_focused(window) && parse_budget(&input.read(cx).value()) != overview.budget {
-                    input.update(cx, |s, cx| s.set_value(text, window, cx));
+    /// Show loaded values in the inputs the user is not typing in.
+    fn sync_inputs(&mut self, overview: &Overview, window: &mut Window, cx: &mut Context<Self>) {
+        for p in &overview.policies {
+            if let Some(input) = self.keep.get(&p.policy.id) {
+                let (input, keep) = (input.clone(), p.policy.keep.to_string());
+                if !input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).value() != keep {
+                    input.update(cx, |s, cx| s.set_value(keep, window, cx));
                 }
             }
         }
+        if let Some(input) = self.budget.clone() {
+            let text = budget_text(overview.budget);
+            if !input.read(cx).focus_handle(cx).is_focused(window) && parse_budget(&input.read(cx).value()) != overview.budget {
+                input.update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
+    }
 
+    fn smart_card(&mut self, overview: &Overview, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
         let active = overview.policies.iter().any(|p| p.active);
         let header = h_flex()
             .px_6()

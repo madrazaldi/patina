@@ -40,6 +40,10 @@ pub enum StoreEvent {
     Undone(u64),
 }
 
+/// Notified on every playback tick (position, volume, buffering). Only the player's views
+/// follow it, so the pages, which observe the [`Store`], are not woken once a second.
+pub struct Ticker;
+
 pub struct Store {
     pub connected: bool,
     pub stage: Stage,
@@ -75,6 +79,8 @@ pub struct Store {
     pub panel: Option<Panel>,
     /// Bumped on every reconnect so artwork that failed meanwhile is fetched again.
     pub art_epoch: u64,
+    /// Notified instead of the store when only the playing item's progress changed.
+    pub ticker: Entity<Ticker>,
     /// Settings edits not yet written, and whether a write is under way.
     unsaved: Vec<Edit>,
     flushing: bool,
@@ -98,6 +104,7 @@ pub fn store(cx: &App) -> Entity<Store> {
 pub fn init(mut events: UnboundedReceiver<CoreEvent>, cx: &mut App) {
     let app = core(cx);
     let snap = app.snapshot();
+    let ticker = cx.new(|_| Ticker);
     let entity = cx.new(|_| Store {
         connected: snap.connected,
         stage: snap.stage,
@@ -121,6 +128,7 @@ pub fn init(mut events: UnboundedReceiver<CoreEvent>, cx: &mut App) {
         search_all: false,
         panel: None,
         art_epoch: 0,
+        ticker,
         unsaved: Vec::new(),
         flushing: false,
         pending: None,
@@ -200,10 +208,19 @@ impl Store {
                 }
             }
             CoreEvent::NowPlaying(np) => {
-                self.now_playing = np.map(|b| *b);
+                let np = np.map(|b| *b);
+                let same_item = match (&self.now_playing, &np) {
+                    (Some(a), Some(b)) => a.uid == b.uid,
+                    (None, None) => true,
+                    _ => false,
+                };
+                self.now_playing = np;
                 // Once something plays the offer is moot (resuming, or the user chose otherwise).
                 if self.now_playing.is_some() {
                     self.saved_queue = None;
+                }
+                if same_item {
+                    return self.tick(cx);
                 }
             }
             CoreEvent::Queue(q) => {
@@ -235,10 +252,21 @@ impl Store {
                 self.downloads_tick += 1;
             }
             CoreEvent::SessionsChanged => self.sessions_tick += 1,
-            CoreEvent::PlaybackState(s) => self.playback = s.map(|b| *b),
+            CoreEvent::PlaybackState(s) => {
+                let had = self.playback.is_some();
+                self.playback = s.map(|b| *b);
+                if had == self.playback.is_some() {
+                    return self.tick(cx);
+                }
+            }
             CoreEvent::PlaybackFailure(f) => self.failure = f.map(|b| *b),
         }
         cx.notify();
+    }
+
+    /// Progress of the same item: wake the player's views, not every page.
+    fn tick(&self, cx: &mut Context<Self>) {
+        self.ticker.update(cx, |_, cx| cx.notify());
     }
 
     /// A revision without a preceding `Changes` could affect anything.

@@ -3,6 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{Local, NaiveDate, TimeZone};
 use patina_plex::Metadata;
 
 /// "2h 14m", "48m", "35s".
@@ -45,25 +46,9 @@ pub fn bitrate(kbps: i64) -> String {
     if kbps >= 1000 { format!("{:.1} Mbps", kbps as f64 / 1000.) } else { format!("{kbps} kbps") }
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/// Days since 1970-01-01 → (year, month 1..=12, day).
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-/// The local UTC offset is not known without a timezone database, so dates are UTC.
+/// "Mar 4, 2024", in local time.
 pub fn date(ts: i64) -> String {
-    let (y, m, d) = civil(ts.div_euclid(86_400));
-    format!("{} {d}, {y}", MONTHS[(m - 1) as usize])
+    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%b %-d, %Y").to_string()).unwrap_or_default()
 }
 
 pub fn now() -> i64 {
@@ -85,14 +70,7 @@ pub fn ago(ts: i64) -> String {
 
 /// "2024-03-04" → "Mar 4, 2024".
 pub fn air_date(s: &str) -> String {
-    let parts: Vec<&str> = s.split('-').collect();
-    if let [y, m, d] = parts[..]
-        && let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i64>(), m.parse::<usize>(), d.parse::<u32>())
-        && (1..=12).contains(&m)
-    {
-        return format!("{} {d}, {y}", MONTHS[m - 1]);
-    }
-    s.to_string()
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").map_or_else(|_| s.to_string(), |d| d.format("%b %-d, %Y").to_string())
 }
 
 pub fn initials(name: &str) -> String {
@@ -218,7 +196,8 @@ mod tests {
 
     #[test]
     fn dates() {
-        assert_eq!(date(1_709_510_400), "Mar 4, 2024");
+        // Midday UTC, so it is March 4 in every time zone within 11 hours of UTC.
+        assert_eq!(date(1_709_553_600), "Mar 4, 2024");
         assert_eq!(air_date("2024-03-04"), "Mar 4, 2024");
         assert_eq!(air_date("soon"), "soon");
     }

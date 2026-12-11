@@ -160,19 +160,30 @@ pub fn confirm(
     });
 }
 
+/// How a [`toned_badge`] is coloured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Tint,
+    Danger,
+}
+
 /// An outlined badge (`<Badge variant="outline">`).
 pub fn badge(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .flex_none()
-        .px_2()
-        .py_0p5()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .font_medium()
-        .text_color(cx.theme().foreground)
-        .child(text.into())
+    toned_badge(text, Tone::Plain, cx)
+}
+
+/// An outlined badge in the accent or the danger colour.
+pub fn toned_badge(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let theme = cx.theme();
+    let tint = crate::store::store(cx).read(cx).tint();
+    let d = div().flex_none().px_2().py_0p5().rounded(px(6.)).border_1().text_xs().font_medium().line_height(px(16.)).whitespace_nowrap();
+    match tone {
+        Tone::Plain => d.border_color(theme.border).text_color(theme.foreground),
+        Tone::Tint => d.border_color(tint.opacity(0.4)).bg(tint.opacity(0.1)).text_color(tint),
+        Tone::Danger => d.border_color(theme.danger.opacity(0.4)).text_color(theme.danger),
+    }
+    .child(text.into())
 }
 
 /// A bordered empty state with an icon, an optional title and an optional explanation.
