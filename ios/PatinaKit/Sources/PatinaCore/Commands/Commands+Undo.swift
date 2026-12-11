@@ -3,7 +3,7 @@
 import Foundation
 
 extension Commands {
-    public struct UndoLast: Sendable, Equatable, Decodable {
+    public nonisolated struct UndoLast: Sendable, Equatable, Decodable {
         public var id: Int
         public var label: String
     }

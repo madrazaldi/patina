@@ -139,14 +139,14 @@ extension Ops {
 
 extension Ops.Views.SavedView: Codable {
     /// The JSON the desktop app writes, extra fields kept.
-    public init(from decoder: any Decoder) throws {
+    public nonisolated init(from decoder: any Decoder) throws {
         guard let view = Ops.Views.parse(try JSONValue(from: decoder)) else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not a saved view"))
         }
         self = view
     }
 
-    public func encode(to encoder: any Encoder) throws {
+    public nonisolated func encode(to encoder: any Encoder) throws {
         try Ops.Views.toJson(self).encode(to: encoder)
     }
 }

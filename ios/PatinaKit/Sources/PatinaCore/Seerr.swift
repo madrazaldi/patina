@@ -115,7 +115,7 @@ public nonisolated struct SeerrCan: Sendable, Equatable, Codable {
 }
 
 public nonisolated struct SeerrStatus: Sendable, Equatable, Codable {
-    public struct User: Sendable, Equatable, Codable {
+    public nonisolated struct User: Sendable, Equatable, Codable {
         public var id: Int
         public var name: String
         public var avatar: String?
@@ -136,49 +136,8 @@ public nonisolated struct SeerrConfig: Sendable, Equatable, Codable {
 }
 
 public enum Seerr {
-    public nonisolated struct RequestOptionServer: Sendable, Equatable {
-        public struct RootFolder: Sendable, Equatable {
-            public var path: String
-            public var freeSpace: Int?
-        }
-
-        public var id: Int
-        public var name: String
-        public var isDefault: Bool
-        public var activeProfileId: Int?
-        public var activeDirectory: String?
-        public var profiles: [RawServiceDetails.Profile]
-        public var rootFolders: [RootFolder]
-    }
-
-    public nonisolated struct NewRequest: Sendable, Equatable {
-        public var mediaType: SeerrMediaType
-        public var tmdbId: Int
-        public var tvdbId: Int?
-        public var seasons: [Int]?
-        public var is4k: Bool
-        public var serverId: Int?
-        public var profileId: Int?
-        public var rootFolder: String?
-
-        public init(
-            mediaType: SeerrMediaType, tmdbId: Int, tvdbId: Int? = nil, seasons: [Int]? = nil, is4k: Bool = false,
-            serverId: Int? = nil, profileId: Int? = nil, rootFolder: String? = nil
-        ) {
-            self.mediaType = mediaType
-            self.tmdbId = tmdbId
-            self.tvdbId = tvdbId
-            self.seasons = seasons
-            self.is4k = is4k
-            self.serverId = serverId
-            self.profileId = profileId
-            self.rootFolder = rootFolder
-        }
-    }
-
-public enum Seerr {
     public nonisolated struct RequestOptionServer: Sendable, Equatable, Decodable {
-        public struct RootFolder: Sendable, Equatable, Decodable {
+        public nonisolated struct RootFolder: Sendable, Equatable, Decodable {
             public var path: String
             public var freeSpace: Int?
 
