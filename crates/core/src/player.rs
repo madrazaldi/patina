@@ -93,6 +93,13 @@ pub fn is_active() -> bool {
     ACTIVE.lock().unwrap().is_some()
 }
 
+/// Identifies a marker within an item, whether or not the server gave it an id.
+type MarkerKey = (Option<i64>, i64, String);
+
+fn marker_key(m: &Marker) -> MarkerKey {
+    (m.id, m.start_time_offset.unwrap_or(0), m.kind.clone().unwrap_or_default())
+}
+
 fn uid() -> u64 {
     NEXT_UID.fetch_add(1, Ordering::Relaxed)
 }
@@ -492,7 +499,8 @@ struct Current {
     /// Sidecar subtitle URL -> Plex stream id.
     sidecars: HashMap<String, i64>,
     active_marker: Option<Marker>,
-    prompted_marker: Option<i64>,
+    /// The marker already offered or skipped, so it is handled once (markers may lack an id).
+    prompted_marker: Option<MarkerKey>,
     /// In the closing credits or last seconds, with something queued after.
     ending: bool,
     last_ui: Instant,
@@ -1243,10 +1251,11 @@ impl Player {
             .cloned();
         c.active_marker = marker.clone();
         let Some(m) = marker else { return };
-        if c.prompted_marker == m.id {
+        let key = marker_key(&m);
+        if c.prompted_marker.as_ref() == Some(&key) {
             return;
         }
-        c.prompted_marker = m.id;
+        c.prompted_marker = Some(key);
         let is_intro = m.kind.as_deref() == Some("intro");
         let auto = if is_intro { settings.auto_skip_intro } else { settings.auto_skip_credits };
         if auto {
@@ -1464,10 +1473,11 @@ impl Player {
         let first = if next { self.cur_index().map(|i| i + 1) } else { None };
         let mut added = Vec::new();
         let mut later = Vec::new();
-        for (n, it) in items.into_iter().enumerate() {
+        for it in items {
             let media_index = crate::prefs::media_index(self.scope.as_ref(), &it, None);
             later.push((it.clone(), media_index));
-            match self.insert(it, media_index, first.map(|i| i + n), &[]).await {
+            // Count only items that went in, so one failure doesn't leave a gap in the order.
+            match self.insert(it, media_index, first.map(|i| i + added.len()), &[]).await {
                 Ok(uid) => added.push(uid),
                 Err(e) => tracing::warn!("could not queue item: {e}"),
             }

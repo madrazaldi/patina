@@ -60,7 +60,7 @@ impl PlexServer {
     pub async fn butler_tasks(&self) -> Result<Vec<ButlerTask>> {
         let v = self.raw(Method::GET, "/butler", &Params::new()).await?;
         let list = v.pointer("/ButlerTasks/ButlerTask").cloned().unwrap_or_default();
-        Ok(serde_json::from_value(list).unwrap_or_default())
+        crate::client::decode_list("/butler", list)
     }
 
     pub async fn start_all_butler_tasks(&self) -> Result<()> {
@@ -126,5 +126,11 @@ impl PlexServer {
     /// Download the server database backup (zip bytes).
     pub async fn download_database(&self) -> Result<Vec<u8>> {
         Ok(self.bytes("/diagnostics/databases", &Params::new()).await?.0)
+    }
+
+    /// The logs (`logs`) or database backup (`databases`) as a response to
+    /// stream, since a database can be far too big to hold in memory.
+    pub async fn diagnostics(&self, kind: &str) -> Result<reqwest::Response> {
+        self.download(&format!("/diagnostics/{kind}"), &Params::new()).await
     }
 }

@@ -19,11 +19,13 @@ pub struct Shown {
     pub paused: bool,
     /// Where playback should be now if it kept going (unix ms minus position).
     pub anchor_ms: i64,
+    /// The Discord settings it was shown with, so toggling them takes effect.
+    pub discord: Option<String>,
 }
 
 impl Shown {
     pub fn of(np: &NowPlaying) -> Self {
-        Self { key: format!("{}:{}", np.item.rating_key(), np.uid), paused: np.paused, anchor_ms: now_ms() - np.position_ms }
+        Self { key: format!("{}:{}", np.item.rating_key(), np.uid), paused: np.paused, anchor_ms: now_ms() - np.position_ms, discord: None }
     }
 
     /// Whether going from `a` to `b` changes nothing visible. A drift of
@@ -31,7 +33,7 @@ impl Shown {
     pub fn same(a: Option<&Shown>, b: Option<&Shown>) -> bool {
         match (a, b) {
             (None, None) => true,
-            (Some(a), Some(b)) => a.key == b.key && a.paused == b.paused && (a.anchor_ms - b.anchor_ms).abs() < 3000,
+            (Some(a), Some(b)) => a.key == b.key && a.discord == b.discord && a.paused == b.paused && (a.anchor_ms - b.anchor_ms).abs() < 3000,
             _ => false,
         }
     }
@@ -70,7 +72,9 @@ struct Presence {
 
 /// Follow the now-playing state. Cheap when nothing changed.
 pub fn update(np: Option<&NowPlaying>, settings: &PlayerSettings) {
-    let shown = np.map(Shown::of);
+    let app_id = settings.discord_app_id.trim();
+    let discord = (settings.discord && !app_id.is_empty()).then(|| app_id.to_string());
+    let shown = np.map(|np| Shown { discord: discord.clone(), ..Shown::of(np) });
     {
         let mut last = LAST.lock().unwrap();
         if Shown::same(last.as_ref(), shown.as_ref()) {
@@ -78,7 +82,6 @@ pub fn update(np: Option<&NowPlaying>, settings: &PlayerSettings) {
         }
         *last = shown;
     }
-    let app_id = settings.discord_app_id.trim();
     let presence = np.filter(|_| settings.discord && !app_id.is_empty()).map(|np| {
         let (title, artist, album) = lines(&np.item);
         let (details, state) = match np.item.kind() {

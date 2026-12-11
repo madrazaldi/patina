@@ -26,6 +26,9 @@ use crate::downloads::{self, Download};
 use crate::state::{AppState, CoreEvent};
 use crate::{config, offline, storage};
 
+/// Policies whose items are fetched at the same time.
+const FETCH_CONCURRENCY: usize = 3;
+
 /// What a policy keeps downloaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -299,9 +302,22 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
     let known: HashSet<String> = mine.iter().map(|p| p.id.clone()).collect();
     let offline_watched = offline::watched_offline();
 
+    // A few policies are asked about at once; results keep the policies' order.
+    let enabled: Vec<&Policy> = mine.iter().copied().filter(|p| p.enabled).collect();
+    let fetched: Vec<Result<Vec<Metadata>>> = {
+        use futures::StreamExt;
+        // Owned inputs keep the future `Send` (borrowed ones trip the
+        // compiler's higher-ranked lifetime check in `spawn`).
+        let jobs: Vec<(PlexServer, Policy)> = enabled.iter().map(|p| (session.server.clone(), (*p).clone())).collect();
+        futures::stream::iter(jobs)
+            .map(|(server, p)| async move { fetch(&server, &p).await })
+            .buffered(FETCH_CONCURRENCY)
+            .collect()
+            .await
+    };
     let mut items: Vec<(&Policy, Vec<Metadata>)> = Vec::new();
-    for p in mine.iter().copied().filter(|p| p.enabled) {
-        match fetch(&session.server, p).await {
+    for (p, result) in enabled.into_iter().zip(fetched) {
+        match result {
             Ok(list) => items.push((p, watch_order(p.target, list))),
             // Never remove anything on a guess: this policy sits the round out.
             Err(e) => report.errors.push(format!("{}: {e}", p.title)),

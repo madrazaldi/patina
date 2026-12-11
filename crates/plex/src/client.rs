@@ -67,7 +67,13 @@ impl ClientInfo {
     }
 }
 
+/// The machine's name, looked up once: running `hostname` for every client is slow.
 fn hostname() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(lookup_hostname).clone()
+}
+
+fn lookup_hostname() -> Option<String> {
     std::env::var("HOSTNAME")
         .ok()
         .or_else(|| {
@@ -200,6 +206,17 @@ pub(crate) fn decode<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T>
     serde_path_to_error::deserialize(de).map_err(|source| Error::Decode { path: path.to_string(), source })
 }
 
+/// Like [`decode`], for a list inside a response that was already parsed.
+/// A missing list reads as empty and a lone object as a list of one.
+pub(crate) fn decode_list<T: DeserializeOwned>(path: &str, value: serde_json::Value) -> Result<Vec<T>> {
+    let value = match value {
+        serde_json::Value::Null => return Ok(Vec::new()),
+        v @ serde_json::Value::Object(_) => serde_json::Value::Array(vec![v]),
+        v => v,
+    };
+    serde_path_to_error::deserialize(value).map_err(|source| Error::Decode { path: path.to_string(), source })
+}
+
 fn redact(url: &url::Url) -> String {
     let mut u = url.clone();
     let pairs: Vec<(String, String)> = u
@@ -215,4 +232,20 @@ fn redact(url: &url::Url) -> String {
         u.query_pairs_mut().clear().extend_pairs(pairs);
     }
     u.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn decode_list_shapes() {
+        let none: Vec<i64> = super::decode_list("/x", json!(null)).unwrap();
+        assert!(none.is_empty());
+        let one: Vec<i64> = super::decode_list("/x", json!([1, 2])).unwrap();
+        assert_eq!(one, vec![1, 2]);
+        let single: Vec<serde_json::Map<String, serde_json::Value>> = super::decode_list("/x", json!({"a": 1})).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(super::decode_list::<i64>("/x", json!(["bad"])).is_err());
+    }
 }
