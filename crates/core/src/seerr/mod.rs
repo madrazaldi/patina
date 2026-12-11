@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use patina_plex::{Metadata, MetadataOptions, PlexServer};
@@ -562,9 +562,10 @@ struct Entry {
     key: String,
     client: SeerrClient,
     me: Mutex<Option<RawUser>>,
+    /// Titles of requested media this client has looked up.
+    titles: Mutex<TitleCache>,
 }
 
-static CACHED: Mutex<Option<Arc<Entry>>> = Mutex::new(None);
 
 /// Titles of requested media, oldest first, so the oldest can be dropped.
 #[derive(Default)]
@@ -573,11 +574,15 @@ struct TitleCache {
     order: VecDeque<(SeerrMediaType, i64)>,
 }
 
-static TITLES: LazyLock<Mutex<TitleCache>> = LazyLock::new(Default::default);
+/// This module's share of [`AppState`]: the client, with what it has learned.
+#[derive(Default)]
+pub(crate) struct Service {
+    cached: Mutex<Option<Arc<Entry>>>,
+}
 
-fn remember(media_type: SeerrMediaType, tmdb_id: i64, t: &SeerrTitle) {
+fn remember(entry: &Entry, media_type: SeerrMediaType, tmdb_id: i64, t: &SeerrTitle) {
     let key = (media_type, tmdb_id);
-    let mut cache = TITLES.lock().unwrap();
+    let mut cache = entry.titles.lock().unwrap();
     cache.order.retain(|k| *k != key);
     cache.order.push_back(key);
     cache.titles.insert(key, t.into());
@@ -586,8 +591,8 @@ fn remember(media_type: SeerrMediaType, tmdb_id: i64, t: &SeerrTitle) {
     }
 }
 
-fn known(media_type: SeerrMediaType, tmdb_id: i64) -> Option<Known> {
-    TITLES.lock().unwrap().titles.get(&(media_type, tmdb_id)).cloned()
+fn known(entry: &Entry, media_type: SeerrMediaType, tmdb_id: i64) -> Option<Known> {
+    entry.titles.lock().unwrap().titles.get(&(media_type, tmdb_id)).cloned()
 }
 
 /// The configured instance; `None` when Seerr is not set up.
@@ -611,10 +616,10 @@ fn client_for(url: &str, api_key: &str, app: &AppState) -> Result<Arc<Entry>> {
     } else {
         (format!("{url}|key|{api_key}"), SeerrAuth::ApiKey(api_key.to_owned()))
     };
-    if let Some(entry) = CACHED.lock().unwrap().as_ref().filter(|e| e.key == key) {
+    if let Some(entry) = app.seerr.cached.lock().unwrap().as_ref().filter(|e| e.key == key) {
         return Ok(entry.clone());
     }
-    Ok(Arc::new(Entry { key, client: SeerrClient::new(url, auth)?, me: Mutex::new(None) }))
+    Ok(Arc::new(Entry { key, client: SeerrClient::new(url, auth)?, me: Mutex::new(None), titles: Default::default() }))
 }
 
 fn current(app: &AppState) -> Result<Arc<Entry>> {
@@ -623,7 +628,7 @@ fn current(app: &AppState) -> Result<Arc<Entry>> {
         return Err(SeerrError::new("Seerr is not set up. Add it in Settings."));
     }
     let entry = client_for(s.url.trim(), s.api_key.trim(), app)?;
-    *CACHED.lock().unwrap() = Some(entry.clone());
+    *app.seerr.cached.lock().unwrap() = Some(entry.clone());
     Ok(entry)
 }
 
@@ -686,13 +691,13 @@ pub async fn connect(app: &AppState, url: &str, api_key: Option<&str>) -> Result
         Ok(())
     })
     .map_err(|e| SeerrError::new(format!("{e:#}")))?;
-    *CACHED.lock().unwrap() = Some(entry);
+    *app.seerr.cached.lock().unwrap() = Some(entry);
     Ok(result)
 }
 
 /// Forget the instance: clear the saved address and key.
 pub fn disconnect(app: &AppState) -> Result<()> {
-    *CACHED.lock().unwrap() = None;
+    *app.seerr.cached.lock().unwrap() = None;
     app.try_update_settings(|s| {
         s.seerr.url.clear();
         s.seerr.api_key.clear();
@@ -824,7 +829,7 @@ pub async fn details(app: &AppState, media_type: SeerrMediaType, tmdb_id: i64) -
 async fn details_of(entry: &Entry, media_type: SeerrMediaType, tmdb_id: i64, plex: Option<&PlexServer>) -> Result<SeerrDetails> {
     let user = me(entry).await?;
     let (mut base, raw) = raw_title(entry, media_type, tmdb_id).await?;
-    remember(media_type, tmdb_id, &base);
+    remember(entry, media_type, tmdb_id, &base);
     let (tagline, genres, info, runtime, tv) = match &raw {
         Raw::Movie(m) => (&m.tagline, &m.genres, m.media_info.as_ref(), m.runtime, None),
         Raw::Tv(t) => (&t.tagline, &t.genres, t.media_info.as_ref(), t.episode_run_time.first().copied(), Some(t)),
@@ -991,13 +996,13 @@ async fn requests_of(entry: &Entry, filter: RequestFilter, page: u32, mine: bool
         .results
         .iter()
         .filter_map(|r| Some((kind_of(r), r.media.as_ref()?.tmdb_id?)))
-        .filter(|(kind, id)| known(*kind, *id).is_none())
+        .filter(|(kind, id)| known(entry, *kind, *id).is_none())
         .collect();
     missing.sort_by_key(|(kind, id)| (*kind == SeerrMediaType::Tv, *id));
     missing.dedup();
     futures::future::join_all(missing.into_iter().map(async |(kind, id)| {
         if let Ok((t, _)) = raw_title(entry, kind, id).await {
-            remember(kind, id, &t);
+            remember(entry, kind, id, &t);
         }
     }))
     .await;
@@ -1005,7 +1010,7 @@ async fn requests_of(entry: &Entry, filter: RequestFilter, page: u32, mine: bool
         let media_type = kind_of(r);
         let tmdb_id = r.media.as_ref().and_then(|m| m.tmdb_id);
         // Shown by its TMDB id instead when Seerr can't say.
-        let title = tmdb_id.and_then(|id| known(media_type, id));
+        let title = tmdb_id.and_then(|id| known(entry, media_type, id));
         let r = RawMediaRequest { kind: Some(media_type), ..r.clone() };
         let mut out = request_from(&r, Some(user.id), title.as_ref());
         if out.title.is_empty() {
@@ -1068,11 +1073,8 @@ fn page_url_of(entry: &Entry, media_type: SeerrMediaType, tmdb_id: i64) -> Strin
 }
 
 /// Forget the client and the remembered titles (tests, and a sign-out that changes the Plex token).
-pub fn reset() {
-    *CACHED.lock().unwrap() = None;
-    let mut cache = TITLES.lock().unwrap();
-    cache.titles.clear();
-    cache.order.clear();
+pub fn reset(app: &AppState) {
+    *app.seerr.cached.lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -1090,7 +1092,7 @@ mod tests {
     }
 
     fn entry(url: &str, auth: SeerrAuth) -> Entry {
-        Entry { key: String::new(), client: SeerrClient::new(url, auth).unwrap(), me: Mutex::new(None) }
+        Entry { key: String::new(), client: SeerrClient::new(url, auth).unwrap(), me: Mutex::new(None), titles: Default::default() }
     }
 
     #[test]
@@ -1362,19 +1364,20 @@ mod tests {
 
     #[test]
     fn the_title_cache_drops_the_oldest() {
-        // Other tests remember titles too, so only look at what the 1000 limit must decide.
+        let e = entry("http://127.0.0.1:1", SeerrAuth::ApiKey("k".into()));
+        let entry = &e;
         let t = movie_title();
         for id in 100_000..101_100 {
-            remember(SeerrMediaType::Tv, id, &t);
+            remember(entry, SeerrMediaType::Tv, id, &t);
         }
-        assert!(known(SeerrMediaType::Tv, 100_000).is_none());
-        assert!(known(SeerrMediaType::Tv, 101_099).is_some());
+        assert!(known(entry, SeerrMediaType::Tv, 100_000).is_none());
+        assert!(known(entry, SeerrMediaType::Tv, 101_099).is_some());
         // Remembering again makes a title the newest, so it outlives the ones that came after it.
-        remember(SeerrMediaType::Tv, 100_200, &t);
+        remember(entry, SeerrMediaType::Tv, 100_200, &t);
         for id in 200_000..200_150 {
-            remember(SeerrMediaType::Tv, id, &t);
+            remember(entry, SeerrMediaType::Tv, id, &t);
         }
-        assert!(known(SeerrMediaType::Tv, 100_200).is_some());
-        assert!(known(SeerrMediaType::Tv, 100_201).is_none());
+        assert!(known(entry, SeerrMediaType::Tv, 100_200).is_some());
+        assert!(known(entry, SeerrMediaType::Tv, 100_201).is_none());
     }
 }

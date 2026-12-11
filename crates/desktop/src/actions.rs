@@ -39,7 +39,7 @@ pub fn play_with(item: &Metadata, opts: PlayOptions, cx: &mut App) {
         radio: opts.radio,
         ..Default::default()
     };
-    let _guard = patina_core::runtime().enter();
+    let _guard = crate::core::runtime().enter();
     player::play(app, req);
 }
 
@@ -55,7 +55,7 @@ pub fn set_watched(item: &Metadata, watched: bool, cx: &mut App) {
 pub fn enqueue(item: &Metadata, next: bool, cx: &mut App) {
     let app = core(cx);
     let item = Box::new(item.clone());
-    let _guard = patina_core::runtime().enter();
+    let _guard = crate::core::runtime().enter();
     player::queue(app, QueueCommand::Add { item, next });
 }
 

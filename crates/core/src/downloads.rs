@@ -2,7 +2,7 @@
 //! manifest transactions coordinate pause, remove and progress across processes.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -52,16 +52,21 @@ pub struct Download {
     pub policy: Option<String>,
 }
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Bytes received by this process's transfers since their last save to the manifest. Shown at
-/// once, saved every few seconds, so a transfer doesn't rewrite and sync the file twice a second.
-static PROGRESS: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+/// This module's share of [`AppState`].
+#[derive(Default)]
+pub(crate) struct Service {
+    /// Whether this process's worker runs.
+    running: Arc<AtomicBool>,
+    /// Bytes received by this process's transfers since their last save to the manifest. Shown
+    /// at once, saved every few seconds, so a transfer doesn't rewrite and sync the file twice
+    /// a second.
+    progress: Mutex<HashMap<String, i64>>,
+}
 /// How often a running transfer saves its byte count for other processes.
 const SAVE_PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
-fn set_progress(id: &str, received: Option<i64>) {
-    let mut map = PROGRESS.lock().unwrap();
-    let map = map.get_or_insert_with(HashMap::new);
+fn set_progress(app: &AppState, id: &str, received: Option<i64>) {
+    let mut map = app.downloads.progress.lock().unwrap();
     match received {
         Some(n) => {
             map.insert(id.to_string(), n);
@@ -73,12 +78,12 @@ fn set_progress(id: &str, received: Option<i64>) {
 }
 
 /// Clears a busy flag when dropped, also when the task holding it panics.
-struct Busy(&'static AtomicBool);
+struct Busy(Arc<AtomicBool>);
 
 impl Busy {
     /// The flag, unless it was already set.
-    fn claim(flag: &'static AtomicBool) -> Option<Self> {
-        (!flag.swap(true, Ordering::SeqCst)).then_some(Busy(flag))
+    fn claim(flag: &Arc<AtomicBool>) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Busy(flag.clone()))
     }
 }
 
@@ -97,25 +102,25 @@ fn update<R>(f: impl FnOnce(&mut Vec<Download>) -> R) -> Result<R> {
     storage::update_json(&manifest(), f)
 }
 
-pub fn list() -> Vec<Download> {
+pub fn list(app: &AppState) -> Vec<Download> {
     let mut list: Vec<Download> = storage::read_json(&manifest()).unwrap_or_else(|e| {
         tracing::error!("downloads: {e:#}");
         Vec::new()
     });
-    if let Some(progress) = PROGRESS.lock().unwrap().as_ref() {
-        for d in list.iter_mut().filter(|d| d.state == State::Downloading) {
-            if let Some(&n) = progress.get(&d.id) {
-                d.received = d.received.max(n);
-            }
+    let progress = app.downloads.progress.lock().unwrap();
+    for d in list.iter_mut().filter(|d| d.state == State::Downloading) {
+        if let Some(&n) = progress.get(&d.id) {
+            d.received = d.received.max(n);
         }
     }
+    drop(progress);
     list
 }
-fn entry(id: &str) -> Option<Download> {
-    list().into_iter().find(|d| d.id == id)
+fn entry(app: &AppState, id: &str) -> Option<Download> {
+    list(app).into_iter().find(|d| d.id == id)
 }
 fn emit(app: &AppState) {
-    app.emit(CoreEvent::Downloads(list()));
+    app.emit(CoreEvent::Downloads(list(app)));
 }
 fn change(app: &AppState, f: impl FnOnce(&mut Vec<Download>)) {
     if let Err(e) = update(f) {
@@ -123,8 +128,8 @@ fn change(app: &AppState, f: impl FnOnce(&mut Vec<Download>)) {
     }
     emit(app);
 }
-pub fn poster(id: &str) -> Option<PathBuf> {
-    entry(id)?.poster.map(PathBuf::from)
+pub fn poster(app: &AppState, id: &str) -> Option<PathBuf> {
+    entry(app, id)?.poster.map(PathBuf::from)
 }
 
 /// Identity of a download: one file per server, account and item.
@@ -252,8 +257,8 @@ pub fn retry(app: &AppState, id: &str) {
 }
 
 /// Preserve server/account identity all the way into offline playback.
-pub fn files(ids: &[String]) -> Vec<Download> {
-    let list = list();
+pub fn files(app: &AppState, ids: &[String]) -> Vec<Download> {
+    let list = list(app);
     ids.iter()
         .filter_map(|id| list.iter().find(|d| &d.id == id && d.state == State::Done))
         .filter(|d| d.file.as_ref().is_some_and(|p| Path::new(p).exists()))
@@ -262,7 +267,7 @@ pub fn files(ids: &[String]) -> Vec<Download> {
 }
 
 pub fn resume(app: &AppState) {
-    let Some(busy) = Busy::claim(&RUNNING) else { return };
+    let Some(busy) = Busy::claim(&app.downloads.running) else { return };
     let app = app.clone();
     app.clone().spawn(async move {
         let _busy = busy;
@@ -299,8 +304,8 @@ async fn worker(app: &AppState) -> Result<()> {
         let mut result = Ok(false);
         for attempt in 0..3 {
             result = fetch(app, &session.server, &d.id).await;
-            set_progress(&d.id, None);
-            if result.is_ok() || !is_active(&d.id) || !result.as_ref().err().is_some_and(retryable) {
+            set_progress(app, &d.id, None);
+            if result.is_ok() || !is_active(app, &d.id) || !result.as_ref().err().is_some_and(retryable) {
                 break;
             }
             if attempt < 2 {
@@ -322,7 +327,7 @@ async fn worker(app: &AppState) -> Result<()> {
                 }
             }
         })?;
-        if entry(&d.id).is_none() {
+        if entry(app, &d.id).is_none() {
             cleanup(&d);
         }
         emit(app);
@@ -335,8 +340,8 @@ fn retryable(error: &anyhow::Error) -> bool {
             matches!(e.downcast_ref::<patina_plex::Error>(), Some(patina_plex::Error::Status { status: 429 | 500 | 502 | 503 | 504, .. }))
         })
 }
-fn is_active(id: &str) -> bool {
-    entry(id).is_some_and(|d| d.state == State::Downloading)
+fn is_active(app: &AppState, id: &str) -> bool {
+    entry(app, id).is_some_and(|d| d.state == State::Downloading)
 }
 
 fn clean(name: &str) -> String {
@@ -398,7 +403,7 @@ fn response_validator(resp: &reqwest::Response) -> Option<String> {
 }
 
 async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
-    let Some(d) = entry(id) else { return Ok(false) };
+    let Some(d) = entry(app, id) else { return Ok(false) };
     let item = server
         .metadata(d.item.rating_key(), MetadataOptions::default())
         .await?
@@ -440,7 +445,7 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     let mut poster = d.poster.clone();
     if poster.is_none()
         && let Some(thumb) = thumb
-        && let Some(cached) = crate::images::cached_file(thumb, 480, 720).await
+        && let Some(cached) = crate::images::cached_file(app, thumb, 480, 720).await
     {
         let art = artwork_dir();
         tokio::fs::create_dir_all(&art).await?;
@@ -460,7 +465,7 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
             d.source_key = Some(key.to_string());
         }
     })?;
-    if !is_active(id) {
+    if !is_active(app, id) {
         return Ok(false);
     }
     let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).append(offset > 0).open(&partial).await?;
@@ -477,10 +482,10 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
         if check_control {
             last_control = Instant::now();
         }
-        if check_control && !is_active(id) {
+        if check_control && !is_active(app, id) {
             file.flush().await?;
             drop(file);
-            if entry(id).is_none() {
+            if entry(app, id).is_none() {
                 let _ = tokio::fs::remove_file(&partial).await;
                 let _ = tokio::fs::remove_file(&path).await;
             }
@@ -497,7 +502,7 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
         received += chunk.len() as u64;
         if last.elapsed() >= Duration::from_millis(500) {
             last = Instant::now();
-            set_progress(id, Some(received as i64));
+            set_progress(app, id, Some(received as i64));
             if last_saved.elapsed() >= SAVE_PROGRESS_EVERY {
                 last_saved = Instant::now();
                 update(|list| {
@@ -514,7 +519,7 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     file.sync_all().await?;
     drop(file);
     let _lock = storage::lock(&manifest())?;
-    if !is_active(id) {
+    if !is_active(app, id) {
         return Ok(false);
     }
     // A plain rename while the manifest lock is held: no await with the lock taken.
@@ -545,16 +550,16 @@ mod tests {
 
     #[test]
     fn busy_flag_is_released_on_drop_and_on_panic() {
-        static FLAG: AtomicBool = AtomicBool::new(false);
-        let busy = Busy::claim(&FLAG).unwrap();
-        assert!(Busy::claim(&FLAG).is_none());
+        let flag = Arc::new(AtomicBool::new(false));
+        let busy = Busy::claim(&flag).unwrap();
+        assert!(Busy::claim(&flag).is_none());
         drop(busy);
         let caught = std::panic::catch_unwind(|| {
-            let _busy = Busy::claim(&FLAG).unwrap();
+            let _busy = Busy::claim(&flag).unwrap();
             panic!("worker failed");
         });
         assert!(caught.is_err());
-        assert!(Busy::claim(&FLAG).is_some());
+        assert!(Busy::claim(&flag).is_some());
     }
 
     #[test]

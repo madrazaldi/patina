@@ -15,6 +15,8 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::OnceLock;
+
+use crate::state::AppState;
 use std::time::{Duration, Instant};
 
 use patina_plex::{PlexServer, TimelineState, TimelineUpdate};
@@ -292,20 +294,24 @@ impl Sink<PlexServer> for PlexSink {
     }
 }
 
-static REPORTER: OnceLock<Reporter<PlexServer>> = OnceLock::new();
+/// This module's share of [`AppState`]: its reporter, started on first use.
+#[derive(Default)]
+pub(crate) struct Service {
+    reporter: OnceLock<Reporter<PlexServer>>,
+}
 
-/// Wait for the app-wide reporter to deliver what it has (nothing to do if it never started).
-pub async fn flush(timeout: Duration) -> bool {
-    match REPORTER.get() {
+/// Wait for the app's reporter to deliver what it has (nothing to do if it never started).
+pub async fn flush(app: &AppState, timeout: Duration) -> bool {
+    match app.report.reporter.get() {
         Some(reporter) => reporter.flush(timeout).await,
         None => true,
     }
 }
 
-/// The app-wide reporter. One worker for all playback keeps reports in order
+/// The app's reporter. One worker for all playback keeps reports in order
 /// across consecutive playbacks (a retry never overtakes the stop before it).
-pub fn reporter() -> &'static Reporter<PlexServer> {
-    REPORTER.get_or_init(|| Reporter::spawn(&crate::runtime(), PlexSink, Config::default()))
+pub fn reporter(app: &AppState) -> &Reporter<PlexServer> {
+    app.report.reporter.get_or_init(|| Reporter::spawn(app.runtime(), PlexSink, Config::default()))
 }
 
 #[cfg(test)]

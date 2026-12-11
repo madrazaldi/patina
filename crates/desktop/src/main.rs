@@ -42,6 +42,7 @@ fn main() {
     std::mem::forget(runtime);
 
     let (sink, events) = core::GuiSink::new();
+    core::set_runtime(handle.clone());
     let app = AppState::new(Arc::new(sink), handle.clone());
     handle.spawn(patina_core::session::restore(app.clone()));
 
@@ -57,8 +58,9 @@ fn main() {
 
         // Close mpv and let the last playback reports reach Plex. GPUI gives quit futures
         // only a moment, so this blocks here, as the TUI does on exit.
-        cx.on_app_quit(|_| {
-            patina_core::player::shutdown();
+        let quitting = app.clone();
+        cx.on_app_quit(move |_| {
+            patina_core::player::shutdown(&quitting);
             async {}
         })
         .detach();

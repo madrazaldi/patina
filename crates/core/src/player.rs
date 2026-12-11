@@ -32,23 +32,39 @@ use crate::recovery::{self, Scope, SavedQueue};
 use crate::report::{Op, QueueOp, reporter};
 use crate::state::{AppState, NowPlaying, QueueItem, QueueView};
 
-static ACTIVE: Mutex<Option<Arc<Mpv>>> = Mutex::new(None);
-static COMMANDS: Mutex<Option<mpsc::UnboundedSender<Cmd>>> = Mutex::new(None);
-static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-/// Playbacks being driven right now, so quitting can wait for their last reports.
-static RUNS: AtomicUsize = AtomicUsize::new(0);
-/// Bumped by every play request; a launch that is no longer the newest gives up instead of
-/// starting a second mpv or clearing the newer playback's state.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Serializes starting mpv, so two quick play requests can never both start one.
-static SPAWNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn next_generation() -> u64 {
-    GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+/// This module's share of [`AppState`]: the running mpv and the loop that drives it.
+pub(crate) struct Service {
+    active: Mutex<Option<Arc<Mpv>>>,
+    commands: Mutex<Option<mpsc::UnboundedSender<Cmd>>>,
+    next_uid: AtomicU64,
+    /// Playbacks being driven right now, so quitting can wait for their last reports.
+    runs: AtomicUsize,
+    /// Bumped by every play request; a launch that is no longer the newest gives up instead of
+    /// starting a second mpv or clearing the newer playback's state.
+    generation: AtomicU64,
+    /// Serializes starting mpv, so two quick play requests can never both start one.
+    spawning: tokio::sync::Mutex<()>,
 }
 
-fn is_current(generation: u64) -> bool {
-    GENERATION.load(Ordering::SeqCst) == generation
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(None),
+            commands: Mutex::new(None),
+            next_uid: AtomicU64::new(1),
+            runs: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            spawning: tokio::sync::Mutex::const_new(()),
+        }
+    }
+}
+
+fn next_generation(app: &AppState) -> u64 {
+    app.player.generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn is_current(app: &AppState, generation: u64) -> bool {
+    app.player.generation.load(Ordering::SeqCst) == generation
 }
 
 /// The launch was superseded by a newer play request; not an error to show.
@@ -73,24 +89,24 @@ enum Cmd {
     Tune(Tune),
 }
 
-struct RunGuard;
+struct RunGuard(AppState);
 
 impl RunGuard {
-    fn new() -> Self {
-        RUNS.fetch_add(1, Ordering::SeqCst);
-        RunGuard
+    fn new(app: &AppState) -> Self {
+        app.player.runs.fetch_add(1, Ordering::SeqCst);
+        RunGuard(app.clone())
     }
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        RUNS.fetch_sub(1, Ordering::SeqCst);
+        self.0.player.runs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Whether a player is running.
-pub fn is_active() -> bool {
-    ACTIVE.lock().unwrap().is_some()
+pub fn is_active(app: &AppState) -> bool {
+    app.player.active.lock().unwrap().is_some()
 }
 
 /// Identifies a marker within an item, whether or not the server gave it an id.
@@ -100,8 +116,8 @@ fn marker_key(m: &Marker) -> MarkerKey {
     (m.id, m.start_time_offset.unwrap_or(0), m.kind.clone().unwrap_or_default())
 }
 
-fn uid() -> u64 {
-    NEXT_UID.fetch_add(1, Ordering::Relaxed)
+fn uid(app: &AppState) -> u64 {
+    app.player.next_uid.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What to play.
@@ -178,13 +194,13 @@ pub enum QueueCommand {
 
 pub fn play(app: AppState, req: PlayRequest) {
     failure::clear(&app);
-    let generation = next_generation();
+    let generation = next_generation(&app);
     // The account and server this playback belongs to, for a failure reported after a switch.
     let origin = app.session().as_ref().map(Scope::of);
     app.clone().spawn(async move {
         let retry = req.clone();
         if let Err(e) = run(app.clone(), req, origin.clone(), generation).await {
-            if superseded(&e) || !is_current(generation) {
+            if superseded(&e) || !is_current(&app, generation) {
                 // A newer request owns the player and its state now.
                 tracing::debug!("playback launch abandoned: {e:#}");
                 return;
@@ -220,9 +236,9 @@ pub fn play_from(app: AppState, mut req: PlayRequest, offset_ms: i64) {
     play(app, req);
 }
 
-pub fn control(cmd: Control) {
-    let Some(mpv) = ACTIVE.lock().unwrap().clone() else { return };
-    crate::runtime().spawn(async move {
+pub fn control(app: &AppState, cmd: Control) {
+    let Some(mpv) = app.player.active.lock().unwrap().clone() else { return };
+    app.runtime().spawn(async move {
         let _ = match cmd {
             Control::TogglePause => mpv.command(vec![json!("cycle"), json!("pause")]).await.map(|_| ()),
             Control::Play => mpv.set_pause(false).await,
@@ -240,7 +256,7 @@ pub fn control(cmd: Control) {
 pub fn queue_items(app: AppState, items: Vec<Metadata>) -> Result<()> {
     let Some(first) = items.first().cloned() else { return Ok(()); };
     anyhow::ensure!(items.iter().all(|m| queue_kind(m) == queue_kind(&first)), "Select only video or only music for a queue.");
-    let sender = COMMANDS.lock().unwrap().clone().filter(|tx| !tx.is_closed());
+    let sender = app.player.commands.lock().unwrap().clone().filter(|tx| !tx.is_closed());
     if let Some(tx) = sender {
         for item in items { tx.send(Cmd::Queue(QueueCommand::Add { item: Box::new(item), next: false })).map_err(|_| anyhow!("Playback ended; try again."))?; }
     } else {
@@ -251,7 +267,7 @@ pub fn queue_items(app: AppState, items: Vec<Metadata>) -> Result<()> {
 
 /// Edit the running queue. Adding with nothing playing starts playback.
 pub fn queue(app: AppState, cmd: QueueCommand) {
-    let tx = COMMANDS.lock().unwrap().clone();
+    let tx = app.player.commands.lock().unwrap().clone();
     match (tx, cmd) {
         (Some(tx), cmd) if !tx.is_closed() => {
             let _ = tx.send(Cmd::Queue(cmd));
@@ -263,13 +279,13 @@ pub fn queue(app: AppState, cmd: QueueCommand) {
 
 /// Change volume, speed, chapter, repeat or the sleep timer of the running player.
 pub fn tune(app: &AppState, cmd: Tune) {
-    let sender = COMMANDS.lock().unwrap().clone().filter(|tx| !tx.is_closed());
+    let sender = app.player.commands.lock().unwrap().clone().filter(|tx| !tx.is_closed());
     if let Some(tx) = sender {
         let _ = tx.send(Cmd::Tune(cmd));
-    } else if let Some(mpv) = ACTIVE.lock().unwrap().clone() {
+    } else if let Some(mpv) = app.player.active.lock().unwrap().clone() {
         // Playing downloads: no loop to ask, mpv can be changed directly.
         let app = app.clone();
-        crate::runtime().spawn(async move {
+        app.clone().runtime().spawn(async move {
             if let Err(e) = controls::apply(&app, &mpv, cmd).await {
                 app.error(format!("{e:#}"));
             }
@@ -280,19 +296,20 @@ pub fn tune(app: &AppState, cmd: Tune) {
 /// Close mpv when Patina quits. The app exits without running destructors,
 /// so `kill_on_drop` alone would leave the player window behind. Call from
 /// outside the runtime.
-pub fn shutdown() {
-    let mpv = ACTIVE.lock().unwrap().take();
-    crate::runtime().block_on(async move {
+pub fn shutdown(app: &AppState) {
+    let mpv = app.player.active.lock().unwrap().take();
+    let runs = &app.player.runs;
+    app.runtime().block_on(async move {
         if let Some(mpv) = mpv {
             let _ = mpv.quit().await;
             mpv.wait(Duration::from_secs(2)).await;
         }
         // Let the playback loop send its final report, then wait for Plex to take it.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while RUNS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while runs.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        crate::report::flush(Duration::from_secs(5)).await;
+        crate::report::flush(app, Duration::from_secs(5)).await;
     });
 }
 
@@ -575,15 +592,16 @@ enum Internal {
 }
 
 async fn spawn_mpv(
+    app: &AppState,
     settings: &PlayerSettings,
     headers: Vec<(String, String)>,
     generation: u64,
 ) -> Result<(Arc<Mpv>, mpsc::UnboundedReceiver<Event>)> {
-    let _spawning = SPAWNING.lock().await;
-    if !is_current(generation) {
+    let _spawning = app.player.spawning.lock().await;
+    if !is_current(app, generation) {
         return Err(Superseded.into());
     }
-    let previous = ACTIVE.lock().unwrap().take();
+    let previous = app.player.active.lock().unwrap().take();
     if let Some(old) = previous {
         let _ = old.quit().await;
         old.wait(Duration::from_secs(3)).await;
@@ -595,7 +613,7 @@ async fn spawn_mpv(
     })
     .await
     .context("starting mpv (set its path in Settings → Player if it is not on PATH)")?;
-    if !is_current(generation) {
+    if !is_current(app, generation) {
         // A newer request arrived while this mpv started: it is not wanted.
         let _ = mpv.quit().await;
         return Err(Superseded.into());
@@ -605,13 +623,13 @@ async fn spawn_mpv(
         // (older mpv lacks the property).
         let _ = mpv.set_property("media-controls", "no").await;
     }
-    *ACTIVE.lock().unwrap() = Some(mpv.clone());
+    *app.player.active.lock().unwrap() = Some(mpv.clone());
     Ok((mpv, events))
 }
 
 /// Forget the player if it is still the active one; true when it was.
-fn release(mpv: &Arc<Mpv>) -> bool {
-    let mut active = ACTIVE.lock().unwrap();
+fn release(app: &AppState, mpv: &Arc<Mpv>) -> bool {
+    let mut active = app.player.active.lock().unwrap();
     if active.as_ref().is_some_and(|a| Arc::ptr_eq(a, mpv)) {
         *active = None;
         true
@@ -621,7 +639,7 @@ fn release(mpv: &Arc<Mpv>) -> bool {
 }
 
 async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation: u64) -> Result<()> {
-    let _run = RunGuard::new();
+    let _run = RunGuard::new(&app);
     let session = app.session().ok_or_else(|| anyhow!("Not connected to a server."))?;
     // An item found on another server of the account plays, and reports, through that server.
     let server = crate::servers::server_of(&app, &req.item).await?;
@@ -634,12 +652,13 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
     let settings = app.settings().player;
     let forced = req.start_offset_ms.filter(|ms| *ms > 0).map(|ms| (req.item.rating_key().to_string(), ms));
     let queue = build_queue(&server, &req, &settings).await?;
-    if !is_current(generation) {
+    if !is_current(&app, generation) {
         return Err(Superseded.into());
     }
 
     let info = server.client_info().clone();
     let (mpv, mut events) = spawn_mpv(
+        &app,
         &settings,
         vec![
             ("X-Plex-Token".into(), server.token().to_string()),
@@ -650,7 +669,7 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
     )
     .await?;
     let (tx, mut commands) = mpsc::unbounded_channel();
-    *COMMANDS.lock().unwrap() = Some(tx);
+    *app.player.commands.lock().unwrap() = Some(tx);
 
     for (i, name) in ["playlist-pos", "time-pos", "pause", "duration", "aid", "sid", "idle-active", "eof-reached"]
         .iter()
@@ -659,7 +678,7 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
         mpv.observe_property(i as u64 + 1, name).await?;
     }
     Tracker::observe(&mpv).await;
-    controls::apply_saved(&mpv).await;
+    controls::apply_saved(&app, &mpv).await;
     if !settings.skip_key.trim().is_empty() {
         let _ = mpv.bind_message(settings.skip_key.trim(), "patina-skip").await;
     }
@@ -769,7 +788,7 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
 
     // A queue played to its end is done; anything else can be offered again after a restart.
     let at_end = p.finished_queue || p.cur.as_ref().is_some_and(|c| c.reached_end) && !p.has_next();
-    if at_end && controls::repeat() == controls::Repeat::Off {
+    if at_end && controls::repeat(&app) == controls::Repeat::Off {
         let _ = recovery::clear_queue(&scope);
     } else {
         p.persist_queue().await;
@@ -779,12 +798,12 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
         p.finish(&c, completed);
     }
     for session in p.entries.iter().filter_map(|e| e.transcode_session.as_ref()) {
-        reporter().send(server.clone(), Op::StopTranscode(session.clone()));
+        reporter(&app).send(server.clone(), Op::StopTranscode(session.clone()));
     }
-    let ours = release(&mpv);
+    let ours = release(&app, &mpv);
     mpv.wait(Duration::from_secs(2)).await;
-    if ours && ACTIVE.lock().unwrap().is_none() {
-        *COMMANDS.lock().unwrap() = None;
+    if ours && app.player.active.lock().unwrap().is_none() {
+        *app.player.commands.lock().unwrap() = None;
         app.set_now_playing(None);
         app.set_queue(None);
         controls::finished(&app);
@@ -822,7 +841,7 @@ impl Player {
             Some(i) if i < self.entries.len() => self.mpv.loadfile_at(&loaded.url, i, &opts).await?,
             _ => self.mpv.loadfile(&loaded.url, "append", &opts).await?,
         };
-        let entry = Entry { uid: uid(), item, media_index, transcode_session: loaded.transcode_session };
+        let entry = Entry { uid: uid(&self.app), item, media_index, transcode_session: loaded.transcode_session };
         let uid = entry.uid;
         match index {
             Some(i) if i < self.entries.len() => self.entries.insert(i, entry),
@@ -839,7 +858,7 @@ impl Player {
             return;
         }
         let (scope, server) = (self.scope.clone(), self.server.clone());
-        crate::runtime().spawn(async move {
+        self.app.runtime().spawn(async move {
             use futures::StreamExt;
             futures::stream::iter(items)
                 .for_each_concurrent(4, |(item, media_index)| {
@@ -887,15 +906,15 @@ impl Player {
     /// Tell Plex about the current state of an item. Never waits for the answer.
     fn report(&self, c: &Current, state: TimelineState) {
         if let Some(op) = timeline_op(c, state) {
-            reporter().send(self.server.clone(), op);
+            reporter(&self.app).send(self.server.clone(), op);
         }
     }
 
     /// Views refetch watch state once Plex has the last reports.
     fn refresh_after_reports(&self) {
         let app = self.app.clone();
-        crate::runtime().spawn(async move {
-            crate::report::flush(Duration::from_secs(20)).await;
+        self.app.runtime().spawn(async move {
+            crate::report::flush(&app, Duration::from_secs(20)).await;
             app.bump();
         });
     }
@@ -991,7 +1010,7 @@ impl Player {
                         && c.transcode_session.is_none()
                         && Instant::now() > c.applying_until
                     {
-                        sync_stream_choice(&self.server, &self.mpv, c, &name, &data).await;
+                        sync_stream_choice(&self.app, &self.server, &self.mpv, c, &name, &data).await;
                     }
                 }
                 // Playback is over once mpv has gone idle after playing, or after every item failed.
@@ -1018,7 +1037,7 @@ impl Player {
                 self.played_any = true;
                 self.failures_in_a_row = 0;
                 let loaded_key = self.cur.as_ref().and_then(|c| c.item.rating_key.clone());
-                if failure::current().is_some_and(|f| f.item.rating_key != loaded_key) {
+                if failure::current(&self.app).is_some_and(|f| f.item.rating_key != loaded_key) {
                     // Playback moved on to something else that works.
                     failure::clear(&self.app);
                 }
@@ -1041,14 +1060,14 @@ impl Player {
                 if !other && let Some(mut c) = self.cur.take() {
                     let completed = reason == "eof";
                     c.reached_end |= completed;
-                    if completed && !self.has_next_after(c.uid) && controls::repeat() == controls::Repeat::Off {
+                    if completed && !self.has_next_after(c.uid) && controls::repeat(&self.app) == controls::Repeat::Off {
                         self.finished_queue = true;
                     }
                     if reason == "error" {
                         self.on_failure(&c, error.as_deref()).await;
                     }
                     self.finish(&c, completed);
-                    if completed && controls::sleep_at_item_end() {
+                    if completed && controls::sleep_at_item_end(&self.app) {
                         let _ = self.mpv.quit().await;
                     }
                 }
@@ -1137,7 +1156,7 @@ impl Player {
         if c.detail_pending {
             // Queue entries lack markers and sometimes streams; fetch the full item without holding up playback.
             let (server, tx, key, uid) = (self.server.clone(), self.internal.clone(), c.item.rating_key().to_string(), c.uid);
-            crate::runtime().spawn(async move {
+            self.app.runtime().spawn(async move {
                 let item = server.metadata(&key, MetadataOptions::playback()).await.ok().flatten();
                 let _ = tx.send(Internal::Detail { uid, item });
             });
@@ -1163,7 +1182,7 @@ impl Player {
         self.tracker.on_time(t);
         // Repeating one item restarts the file without ending it: when the position jumps from
         // near the end back to the start, the pass that just finished counts as watched.
-        let wrapped = controls::repeat() == controls::Repeat::One
+        let wrapped = controls::repeat(&self.app) == controls::Repeat::One
             && !self.stop_after
             && self.cur.as_ref().is_some_and(|c| c.duration_ms > 0 && c.time_ms >= c.duration_ms - 10_000 && t < 15_000);
         if wrapped && let Some(c) = self.cur.take() {
@@ -1207,7 +1226,7 @@ impl Player {
             self.report(c, if c.paused { TimelineState::Paused } else { TimelineState::Playing });
         }
         if let Some(session) = &c.transcode_session {
-            reporter().send(self.server.clone(), Op::PingTranscode(session.clone()));
+            reporter(&self.app).send(self.server.clone(), Op::PingTranscode(session.clone()));
         }
         self.persist_queue().await;
     }
@@ -1221,10 +1240,10 @@ impl Player {
         let watched = completed || c.reached_end || progress >= self.settings.watched_threshold;
         let time_ms = if watched && c.duration_ms > 0 { c.duration_ms } else { c.time_ms };
         if let Some(op) = timeline_at(c, TimelineState::Stopped, time_ms) {
-            reporter().send(self.server.clone(), op);
+            reporter(&self.app).send(self.server.clone(), op);
         }
         if watched && let Some(rk) = c.item.rating_key.as_deref() {
-            reporter().send(self.server.clone(), Op::Scrobble { rating_key: rk.to_string() });
+            reporter(&self.app).send(self.server.clone(), Op::Scrobble { rating_key: rk.to_string() });
         }
         if let (Some(scope), Some(rk)) = (&self.scope, c.item.rating_key.as_deref()) {
             let saved = if watched { recovery::clear_checkpoint(scope, rk) } else { recovery::save_checkpoint(scope, rk, c.time_ms, c.duration_ms) };
@@ -1290,14 +1309,14 @@ impl Player {
 
     async fn set_stop_after(&mut self, on: bool) {
         self.stop_after = on;
-        controls::set_stop_after(on);
+        controls::set_stop_after(&self.app, on);
         if !on {
             self.sleep_item = false;
         }
         let value = if on { json!("always") } else { self.keep_open.clone() };
         let _ = self.mpv.set_property("keep-open", value).await;
         // Stopping after this item beats repeating it.
-        controls::apply_repeat(&self.mpv, controls::repeat(), on).await;
+        controls::apply_repeat(&self.mpv, controls::repeat(&self.app), on).await;
         if on {
             let _ = self.mpv.show_text("Stopping after this", 1500).await;
         }
@@ -1313,7 +1332,7 @@ impl Player {
         }
         self.extending = true;
         let (server, tx) = (self.server.clone(), self.internal.clone());
-        crate::runtime().spawn(async move {
+        self.app.runtime().spawn(async move {
             let items = server.play_queue(id, Some(50)).await.map(|mc| mc.metadata).unwrap_or_default();
             let _ = tx.send(Internal::Upcoming { items });
         });
@@ -1398,7 +1417,7 @@ impl Player {
                     self.app.error(format!("{e:#}"));
                 }
                 // The sleep timer's "end of item" is "stop after this".
-                let at_end = controls::sleep_at_item_end();
+                let at_end = controls::sleep_at_item_end(&self.app);
                 if at_end && !self.stop_after {
                     self.set_stop_after(true).await;
                 } else if !at_end && self.sleep_item && self.stop_after {
@@ -1424,7 +1443,7 @@ impl Player {
                 } else {
                     // A container's items come from the server; wait for them off the loop.
                     let (server, tx) = (self.server.clone(), self.internal.clone());
-                    crate::runtime().spawn(async move {
+                    self.app.runtime().spawn(async move {
                         let result = leaves(&server, &item).await.map_err(|e| format!("{e:#}"));
                         let _ = tx.send(Internal::Leaves { source: *item, next, result });
                     });
@@ -1435,10 +1454,10 @@ impl Player {
                 self.mpv.playlist_remove(i).await?;
                 let e = self.entries.remove(i);
                 if let Some(s) = &e.transcode_session {
-                    reporter().send(self.server.clone(), Op::StopTranscode(s.clone()));
+                    reporter(&self.app).send(self.server.clone(), Op::StopTranscode(s.clone()));
                 }
                 if let (Some(queue), Some(item)) = (self.play_queue_id, e.item.play_queue_item_id) {
-                    reporter().send(self.server.clone(), Op::PlayQueue(QueueOp::Remove { queue, item }));
+                    reporter(&self.app).send(self.server.clone(), Op::PlayQueue(QueueOp::Remove { queue, item }));
                 }
                 if let Some(order) = self.unshuffled.as_mut() {
                     order.retain(|u| *u != uid);
@@ -1451,7 +1470,7 @@ impl Player {
                 let now = self.index_of(uid).unwrap_or(0);
                 let after = now.checked_sub(1).and_then(|i| self.entries[i].item.play_queue_item_id);
                 if let (Some(queue), Some(item)) = (self.play_queue_id, self.entries[now].item.play_queue_item_id) {
-                    reporter().send(self.server.clone(), Op::PlayQueue(QueueOp::Move { queue, item, after }));
+                    reporter(&self.app).send(self.server.clone(), Op::PlayQueue(QueueOp::Move { queue, item, after }));
                 }
             }
             QueueCommand::Jump { uid } => {
@@ -1491,7 +1510,7 @@ impl Player {
                 _ => self.server.item_uri(&[source.rating_key()]),
             };
             let (server, tx, uids) = (self.server.clone(), self.internal.clone(), added.clone());
-            crate::runtime().spawn(async move {
+            self.app.runtime().spawn(async move {
                 let queue = server.add_to_play_queue(id, &uri, next).await.ok();
                 let _ = tx.send(Internal::Added { uids, queue });
             });
@@ -1538,14 +1557,14 @@ impl Player {
             fastrand::shuffle(&mut upcoming);
             self.reorder_upcoming(&upcoming).await?;
             if let Some(queue) = self.play_queue_id {
-                reporter().send(self.server.clone(), Op::PlayQueue(QueueOp::Shuffle { queue }));
+                reporter(&self.app).send(self.server.clone(), Op::PlayQueue(QueueOp::Shuffle { queue }));
             }
         } else if let Some(order) = self.unshuffled.take() {
             let upcoming: Vec<u64> = self.entries[base.min(self.entries.len())..].iter().map(|e| e.uid).collect();
             let restored: Vec<u64> = order.into_iter().filter(|u| upcoming.contains(u)).collect();
             self.reorder_upcoming(&restored).await?;
             if let Some(queue) = self.play_queue_id {
-                reporter().send(self.server.clone(), Op::PlayQueue(QueueOp::Unshuffle { queue }));
+                reporter(&self.app).send(self.server.clone(), Op::PlayQueue(QueueOp::Unshuffle { queue }));
             }
         }
         Ok(())
@@ -1642,7 +1661,7 @@ async fn apply_plex_streams(server: &PlexServer, mpv: &Mpv, c: &mut Current) {
 }
 
 /// Save a track choice made in mpv back to Plex so other apps agree.
-async fn sync_stream_choice(server: &PlexServer, mpv: &Mpv, c: &Current, prop: &str, data: &Value) {
+async fn sync_stream_choice(app: &AppState, server: &PlexServer, mpv: &Mpv, c: &Current, prop: &str, data: &Value) {
     let Some(part) = c.part() else { return };
     let Some(part_id) = part.id else { return };
     let disabled = data == &Value::Bool(false) || data.as_str() == Some("no");
@@ -1665,7 +1684,7 @@ async fn sync_stream_choice(server: &PlexServer, mpv: &Mpv, c: &Current, prop: &
     };
     let Some(stream_id) = stream_id else { return };
     let (audio, subtitle) = if prop == "aid" { (Some(stream_id), None) } else { (None, Some(stream_id)) };
-    reporter().send(server.clone(), Op::Streams { part_id, audio, subtitle });
+    reporter(app).send(server.clone(), Op::Streams { part_id, audio, subtitle });
 }
 
 // Offline playback -----------------------------------------------------------
@@ -1673,10 +1692,10 @@ async fn sync_stream_choice(server: &PlexServer, mpv: &Mpv, c: &Current, prop: &
 /// Play downloaded files with local checkpoints; the outbox reconciles them when connected.
 pub fn play_files(app: AppState, files: Vec<crate::downloads::Download>) {
     failure::clear(&app);
-    let generation = next_generation();
+    let generation = next_generation(&app);
     app.clone().spawn(async move {
         if let Err(e) = run_files(app.clone(), files, generation).await {
-            if superseded(&e) || !is_current(generation) {
+            if superseded(&e) || !is_current(&app, generation) {
                 tracing::debug!("offline playback launch abandoned: {e:#}");
                 return;
             }
@@ -1687,15 +1706,15 @@ pub fn play_files(app: AppState, files: Vec<crate::downloads::Download>) {
 }
 
 async fn run_files(app: AppState, files: Vec<crate::downloads::Download>, generation: u64) -> Result<()> {
-    let _run = RunGuard::new();
+    let _run = RunGuard::new(&app);
     let settings = app.settings().player;
-    let (mpv, mut events) = spawn_mpv(&settings, Vec::new(), generation).await?;
-    *COMMANDS.lock().unwrap() = None;
+    let (mpv, mut events) = spawn_mpv(&app, &settings, Vec::new(), generation).await?;
+    *app.player.commands.lock().unwrap() = None;
     for (i, name) in ["playlist-pos", "time-pos", "pause", "duration", "idle-active"].iter().enumerate() {
         mpv.observe_property(i as u64 + 1, name).await?;
     }
     Tracker::observe(&mpv).await;
-    controls::apply_saved(&mpv).await;
+    controls::apply_saved(&app, &mpv).await;
     let mut tracker = Tracker::new(ConnectionInfo::offline());
     for download in &files {
         let path = download.file.as_deref().ok_or_else(|| anyhow!("Downloaded file is missing"))?;
@@ -1730,7 +1749,7 @@ async fn run_files(app: AppState, files: Vec<crate::downloads::Download>, genera
                     save(&np, reason == "eof");
                     np = None;
                     current_entry_id = None;
-                    if reason == "eof" && controls::sleep_at_item_end() {
+                    if reason == "eof" && controls::sleep_at_item_end(&app) {
                         let _ = mpv.quit().await;
                     }
                 }
@@ -1799,9 +1818,9 @@ async fn run_files(app: AppState, files: Vec<crate::downloads::Download>, genera
         }
     }
     save(&np, false);
-    let ours = release(&mpv);
+    let ours = release(&app, &mpv);
     mpv.wait(Duration::from_secs(2)).await;
-    if ours && ACTIVE.lock().unwrap().is_none() {
+    if ours && app.player.active.lock().unwrap().is_none() {
         app.set_now_playing(None);
         controls::finished(&app);
     }

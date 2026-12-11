@@ -109,11 +109,11 @@ async fn download_and_offline_worker() {
     downloads::enqueue(&app, "100").await.unwrap();
     let start = Instant::now();
     loop {
-        let d = downloads::list().remove(0);
+        let d = downloads::list(&app).remove(0);
         if d.received > 0 {
             downloads::pause(&app, &d.id);
             tokio::time::sleep(Duration::from_millis(350)).await;
-            assert_eq!(downloads::list()[0].state, downloads::State::Paused);
+            assert_eq!(downloads::list(&app)[0].state, downloads::State::Paused);
             let partial = format!("{}.part", d.file.unwrap());
             assert!(std::fs::metadata(&partial).unwrap().len() > 0);
             if std::env::var("PATINA_TEST_RESUME_VALIDATOR").unwrap() != "normal" {
@@ -128,7 +128,7 @@ async fn download_and_offline_worker() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let d = loop {
-        let d = downloads::list().remove(0);
+        let d = downloads::list(&app).remove(0);
         if d.state == downloads::State::Done {
             break d;
         }
@@ -166,7 +166,7 @@ async fn download_and_offline_worker() {
     downloads::enqueue(&app, "101").await.unwrap();
     let began = Instant::now();
     loop {
-        if downloads::list().iter().any(|d| d.item.rating_key() == "101" && d.state == downloads::State::Downloading && d.received > 0) {
+        if downloads::list(&app).iter().any(|d| d.item.rating_key() == "101" && d.state == downloads::State::Downloading && d.received > 0) {
             break;
         }
         assert!(began.elapsed() < Duration::from_secs(10));
@@ -208,7 +208,7 @@ async fn restart_worker() {
     downloads::resume(&app);
     let start = Instant::now();
     loop {
-        let d = downloads::list().into_iter().find(|d| d.item.rating_key() == "101").expect("interrupted transfer persisted");
+        let d = downloads::list(&app).into_iter().find(|d| d.item.rating_key() == "101").expect("interrupted transfer persisted");
         if d.state == downloads::State::Done {
             assert_eq!(std::fs::read(d.file.unwrap()).unwrap(), vec![42u8; 8 * 1024 * 1024]);
             break;
@@ -295,7 +295,7 @@ async fn mpv_worker() {
         assert!(start.elapsed() < Duration::from_secs(8), "mpv did not resume from the saved position");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    patina_core::player::control(patina_core::player::Control::Next);
+    patina_core::player::control(&app, patina_core::player::Control::Next);
     loop {
         if app.now_playing().is_some_and(|n| n.queue_pos == 1 && n.position_ms > 5100) {
             break;
@@ -304,7 +304,7 @@ async fn mpv_worker() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(offline::position(&d) > 8100, "skipping must checkpoint the previous entry");
-    patina_core::player::control(patina_core::player::Control::SeekTo(18.0));
+    patina_core::player::control(&app, patina_core::player::Control::SeekTo(18.0));
     loop {
         if app.now_playing().is_none() && offline::position(&next) == 0 {
             break;
@@ -312,7 +312,8 @@ async fn mpv_worker() {
         assert!(start.elapsed() < Duration::from_secs(15), "mpv did not persist completion");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::task::spawn_blocking(patina_core::player::shutdown).await.unwrap();
+    let quitting = app.clone();
+    tokio::task::spawn_blocking(move || patina_core::player::shutdown(&quitting)).await.unwrap();
 }
 
 // Playback reporting ------------------------------------------------------------------
@@ -409,7 +410,7 @@ async fn reports_worker() {
     wait_for("playback to start", Duration::from_secs(15), || app.now_playing().is_some_and(|n| n.position_ms > 1500)).await;
 
     let began = Instant::now();
-    player::control(Control::Pause);
+    player::control(&app, Control::Pause);
     wait_for("pause", Duration::from_secs(3), || app.now_playing().is_some_and(|n| n.paused)).await;
     assert!(began.elapsed() < Duration::from_millis(1500), "pause took {:?}", began.elapsed());
 
@@ -418,17 +419,17 @@ async fn reports_worker() {
     wait_for("the queue edit", Duration::from_secs(3), || app.snapshot().queue.is_some_and(|q| q.items.len() == 2)).await;
     assert!(began.elapsed() < Duration::from_millis(1500), "queue edit took {:?}", began.elapsed());
 
-    player::control(Control::Play);
+    player::control(&app, Control::Play);
     let began = Instant::now();
-    player::control(Control::Next);
+    player::control(&app, Control::Next);
     wait_for("the next item", Duration::from_secs(3), || app.now_playing().is_some_and(|n| n.queue_pos == 1 && !n.paused)).await;
     assert!(began.elapsed() < Duration::from_millis(1500), "skipping took {:?}", began.elapsed());
 
     let began = Instant::now();
-    player::control(Control::Stop);
+    player::control(&app, Control::Stop);
     wait_for("playback to end", Duration::from_secs(6), || app.now_playing().is_none()).await;
     assert!(began.elapsed() < Duration::from_secs(4), "stopping took {:?}", began.elapsed());
-    patina_core::report::flush(Duration::from_secs(40)).await;
+    patina_core::report::flush(&app, Duration::from_secs(40)).await;
 }
 
 /// After switching servers mid-playback, the running queue only takes items from the server it plays from.
@@ -521,7 +522,7 @@ async fn queue_switch_worker() {
     let titles: Vec<String> = app.snapshot().queue.unwrap().items.iter().map(|e| e.item.title().to_string()).collect();
     assert_eq!(titles.len(), 2, "Beta's item must not join Alpha's queue: {titles:?}");
 
-    player::control(Control::Stop);
+    player::control(&app, Control::Stop);
     wait_for("playback to end", Duration::from_secs(6), || app.now_playing().is_none()).await;
 }
 
@@ -596,8 +597,8 @@ async fn transcode_tracks_worker() {
     let item = server.metadata("101", MetadataOptions::default()).await.unwrap().unwrap();
     player::play(app.clone(), PlayRequest { item, resume: false, quality: Some("20m-1080".into()), ..Default::default() });
     // The mock has no transcoder, so mpv gives up; what matters is what was saved first.
-    wait_for("playback to start", Duration::from_secs(10), player::is_active).await;
-    wait_for("playback to end", Duration::from_secs(30), || !player::is_active()).await;
+    wait_for("playback to start", Duration::from_secs(10), || player::is_active(&app)).await;
+    wait_for("playback to end", Duration::from_secs(30), || !player::is_active(&app)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
@@ -691,15 +692,15 @@ async fn failure_worker() {
 
     // A file mpv cannot open: the failure arrives with a reason, before anything loaded.
     player::play(app.clone(), PlayRequest { item: item.clone(), resume: false, ..Default::default() });
-    wait_for("the failure", Duration::from_secs(20), || failure::current().is_some()).await;
-    let f = failure::current().unwrap();
+    wait_for("the failure", Duration::from_secs(20), || failure::current(&app).is_some()).await;
+    let f = failure::current(&app).unwrap();
     println!("failure: {} / {:?} / {:?} / {:?}", f.reason, f.detail, f.kind, f.position_ms);
     assert_eq!(f.phase, failure::Phase::Start);
     assert!(!f.reason.is_empty() && f.can_retry);
     assert_eq!(f.position_ms, 0, "the item was meant to start from the beginning");
     assert_eq!(f.lower_quality.as_ref().map(|q| q.id.as_str()), Some("20m-1080"));
     assert_eq!(events.last("playback-failure").unwrap()["item"]["ratingKey"], "100");
-    wait_for("playback to end", Duration::from_secs(10), || app.now_playing().is_none() && !patina_core::player::is_active()).await;
+    wait_for("playback to end", Duration::from_secs(10), || app.now_playing().is_none() && !patina_core::player::is_active(&app)).await;
 
     // Fix the file and retry: playback starts and the failure is gone.
     let fixed = std::process::Command::new("ffmpeg")
@@ -710,7 +711,7 @@ async fn failure_worker() {
     assert!(fixed.success());
     failure::recover(&app, Recover::Retry).unwrap();
     wait_for("playback after retry", Duration::from_secs(15), || app.now_playing().is_some_and(|n| n.position_ms > 1000)).await;
-    assert!(failure::current().is_none());
+    assert!(failure::current(&app).is_none());
     assert!(events.last("playback-failure").unwrap().is_null());
 
     // Controls and diagnostics.
@@ -719,7 +720,7 @@ async fn failure_worker() {
     player::tune(&app, Tune::Repeat { mode: Repeat::All });
     player::tune(&app, Tune::SleepMinutes { minutes: 30 });
     wait_for("the controls to apply", Duration::from_secs(5), || {
-        patina_core::controls::playback_state().is_some_and(|s| s.volume == 40.0 && s.speed == 1.5 && s.repeat == Repeat::All && s.sleep.is_some())
+        patina_core::controls::playback_state(&app).is_some_and(|s| s.volume == 40.0 && s.speed == 1.5 && s.repeat == Repeat::All && s.sleep.is_some())
     })
     .await;
     let state = events.last("playback-state").unwrap();
@@ -732,13 +733,13 @@ async fn failure_worker() {
     player::tune(&app, Tune::SleepOff);
     wait_for("sleep off", Duration::from_secs(5), || app.now_playing().is_some_and(|n| !n.stop_after)).await;
     player::tune(&app, Tune::Mute { on: Some(true) });
-    wait_for("mute", Duration::from_secs(5), || patina_core::controls::playback_state().is_some_and(|s| s.muted)).await;
+    wait_for("mute", Duration::from_secs(5), || patina_core::controls::playback_state(&app).is_some_and(|s| s.muted)).await;
     player::tune(&app, Tune::Repeat { mode: Repeat::Off });
 
     // The queue is saved while playing, and offered again after stopping.
     wait_for("a saved queue", Duration::from_secs(15), || patina_core::ops::playback::saved_queue(&app).is_some_and(|q| q.position_ms > 1000)).await;
-    player::control(Control::Stop);
-    wait_for("playback to end", Duration::from_secs(8), || app.now_playing().is_none() && !patina_core::player::is_active()).await;
+    player::control(&app, Control::Stop);
+    wait_for("playback to end", Duration::from_secs(8), || app.now_playing().is_none() && !patina_core::player::is_active(&app)).await;
     let saved = patina_core::ops::playback::saved_queue(&app).expect("the queue stays saved after stopping");
     assert_eq!(saved.current.rating_key(), "100");
     println!("saved at {} ms", saved.position_ms);
@@ -748,9 +749,9 @@ async fn failure_worker() {
     assert!(app.now_playing().unwrap().position_ms < saved.position_ms + 15_000, "resumed at the saved position, not the start");
 
     // Stopping and forgetting clears the offer; a finished queue is not offered.
-    player::control(Control::Stop);
-    wait_for("playback to end", Duration::from_secs(8), || app.now_playing().is_none() && !patina_core::player::is_active()).await;
+    player::control(&app, Control::Stop);
+    wait_for("playback to end", Duration::from_secs(8), || app.now_playing().is_none() && !patina_core::player::is_active(&app)).await;
     patina_core::ops::playback::forget_saved(&app);
     assert!(patina_core::ops::playback::saved_queue(&app).is_none());
-    patina_core::report::flush(Duration::from_secs(10)).await;
+    patina_core::report::flush(&app, Duration::from_secs(10)).await;
 }

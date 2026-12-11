@@ -98,7 +98,7 @@ pub fn fingerprint() -> String {
 }
 
 fn notify(app: &AppState) {
-    app.emit(CoreEvent::Downloads(downloads::list()));
+    app.emit(CoreEvent::Downloads(downloads::list(app)));
 }
 
 // Evaluation -----------------------------------------------------------------
@@ -263,19 +263,23 @@ pub struct Report {
     pub errors: Vec<String>,
 }
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
-static PENDING: AtomicBool = AtomicBool::new(false);
-static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+/// This module's share of [`AppState`]: whether a round runs or is due, and when one last ran.
+#[derive(Default)]
+pub(crate) struct Service {
+    running: AtomicBool,
+    pending: AtomicBool,
+    last: Mutex<Option<Instant>>,
+}
 
-struct Running;
-impl Running {
-    fn start() -> Option<Self> {
-        (!RUNNING.swap(true, Ordering::SeqCst)).then_some(Running)
+struct Running<'a>(&'a AtomicBool);
+impl<'a> Running<'a> {
+    fn start(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Running(flag))
     }
 }
-impl Drop for Running {
+impl Drop for Running<'_> {
     fn drop(&mut self) {
-        RUNNING.store(false, Ordering::SeqCst);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -291,10 +295,10 @@ async fn fetch(server: &PlexServer, p: &Policy) -> Result<Vec<Metadata>> {
 pub async fn reconcile(app: &AppState) -> Result<Report> {
     let mut report = Report::default();
     let Some(session) = app.session() else { return Ok(report) };
-    let Some(_running) = Running::start() else { return Ok(report) };
+    let Some(_running) = Running::start(&app.smart.running) else { return Ok(report) };
     // Another Patina process may be reconciling the same files.
     let Some(_lease) = storage::try_lock(&config::config_dir().join("smart-downloads-run"))? else { return Ok(report) };
-    *LAST.lock().unwrap() = Some(Instant::now());
+    *app.smart.last.lock().unwrap() = Some(Instant::now());
 
     let scope = crate::prefs::Scope { account: offline::account(&session), server: session.server_id.clone() };
     let saved = load();
@@ -328,7 +332,7 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
         return Ok(report);
     }
 
-    let all = downloads::list();
+    let all = downloads::list(app);
     let (held, outside) = split(&all, &scope);
     let fetched: Vec<Fetched> =
         items.iter().map(|(p, list)| Fetched { policy: p, candidates: candidates(list, &scope, &offline_watched) }).collect();
@@ -366,17 +370,17 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
 
 /// Reconcile shortly, coalescing requests; no more than once every 20 seconds.
 pub fn reconcile_soon(app: &AppState) {
-    if PENDING.swap(true, Ordering::SeqCst) {
+    if app.smart.pending.swap(true, Ordering::SeqCst) {
         return;
     }
     let wait = {
-        let since = LAST.lock().unwrap().map(|t| t.elapsed()).unwrap_or(Duration::from_secs(3600));
+        let since = app.smart.last.lock().unwrap().map(|t| t.elapsed()).unwrap_or(Duration::from_secs(3600));
         Duration::from_secs(20).saturating_sub(since).max(Duration::from_secs(2))
     };
     let app = app.clone();
     app.clone().spawn(async move {
         tokio::time::sleep(wait).await;
-        PENDING.store(false, Ordering::SeqCst);
+        app.smart.pending.store(false, Ordering::SeqCst);
         match reconcile(&app).await {
             Ok(r) => r.errors.iter().for_each(|e| tracing::debug!("smart downloads: {e}")),
             Err(e) => tracing::debug!("smart downloads: {e:#}"),
@@ -411,7 +415,7 @@ pub struct Overview {
 
 pub fn overview(app: &AppState) -> Overview {
     let saved = load();
-    let all = downloads::list();
+    let all = downloads::list(app);
     let scope = crate::prefs::current_scope(app);
     let policies = saved
         .policies
@@ -509,7 +513,7 @@ pub fn update_policy(app: &AppState, id: &str, patch: Patch) -> Result<()> {
 /// too with `delete_downloads`.
 pub fn remove_policy(app: &AppState, id: &str, delete_downloads: bool) -> Result<()> {
     update(|saved| saved.policies.retain(|p| p.id != id))?;
-    let owned: Vec<String> = downloads::list().into_iter().filter(|d| d.policy.as_deref() == Some(id)).map(|d| d.id).collect();
+    let owned: Vec<String> = downloads::list(app).into_iter().filter(|d| d.policy.as_deref() == Some(id)).map(|d| d.id).collect();
     if delete_downloads {
         for download in &owned {
             downloads::remove(app, download);

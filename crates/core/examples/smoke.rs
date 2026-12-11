@@ -72,6 +72,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(follow);
     while let Ok(Some(_)) = tokio::time::timeout_at(deadline, events.recv()).await {}
-    player::control(player::Control::Stop);
+    player::control(&app, player::Control::Stop);
     Ok(())
 }

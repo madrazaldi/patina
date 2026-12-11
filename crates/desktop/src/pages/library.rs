@@ -543,7 +543,7 @@ impl Library {
                 "queue" => {
                     let n = list.len();
                     let result = {
-                        let _guard = patina_core::runtime().enter();
+                        let _guard = crate::core::runtime().enter();
                         patina_core::player::queue_items(app.clone(), list.clone())
                     };
                     this.update(cx, |l, _| match result {

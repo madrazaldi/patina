@@ -158,26 +158,40 @@ struct Tuning {
     stop_after: bool,
 }
 
-static TUNING: Mutex<Tuning> = Mutex::new(Tuning { volume: None, muted: false, repeat: Repeat::Off, sleep: None, stop_after: false });
-static STATE: Mutex<Option<PlaybackState>> = Mutex::new(None);
-static NEXT_TIMER: AtomicU64 = AtomicU64::new(1);
+/// This module's share of [`AppState`]: the choices that outlive one mpv, and the last
+/// published state.
+pub(crate) struct Service {
+    tuning: Mutex<Tuning>,
+    state: Mutex<Option<PlaybackState>>,
+    next_timer: AtomicU64,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            tuning: Mutex::new(Tuning { volume: None, muted: false, repeat: Repeat::Off, sleep: None, stop_after: false }),
+            state: Mutex::new(None),
+            next_timer: AtomicU64::new(1),
+        }
+    }
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default()
 }
 
 /// The last published state; `None` when nothing is playing.
-pub fn playback_state() -> Option<PlaybackState> {
-    STATE.lock().unwrap().clone()
+pub fn playback_state(app: &AppState) -> Option<PlaybackState> {
+    app.controls.state.lock().unwrap().clone()
 }
 
-pub fn repeat() -> Repeat {
-    TUNING.lock().unwrap().repeat
+pub fn repeat(app: &AppState) -> Repeat {
+    app.controls.tuning.lock().unwrap().repeat
 }
 
 /// The player toggled "stop after this"; repeat-one must not keep the item from ending.
-pub fn set_stop_after(on: bool) {
-    let mut t = TUNING.lock().unwrap();
+pub fn set_stop_after(app: &AppState, on: bool) {
+    let mut t = app.controls.tuning.lock().unwrap();
     t.stop_after = on;
     if !on && t.sleep == Some(Sleep::EndOfItem) {
         t.sleep = None;
@@ -185,14 +199,14 @@ pub fn set_stop_after(on: bool) {
 }
 
 /// Whether the sleep timer is "end of this item".
-pub fn sleep_at_item_end() -> bool {
-    TUNING.lock().unwrap().sleep == Some(Sleep::EndOfItem)
+pub fn sleep_at_item_end(app: &AppState) -> bool {
+    app.controls.tuning.lock().unwrap().sleep == Some(Sleep::EndOfItem)
 }
 
 /// Make a freshly started mpv honour the volume, mute and repeat choices made earlier.
-pub async fn apply_saved(mpv: &Mpv) {
+pub async fn apply_saved(app: &AppState, mpv: &Mpv) {
     let (volume, muted, repeat, stop_after) = {
-        let t = TUNING.lock().unwrap();
+        let t = app.controls.tuning.lock().unwrap();
         (t.volume, t.muted, t.repeat, t.stop_after)
     };
     if let Some(v) = volume {
@@ -214,50 +228,50 @@ pub async fn apply_repeat(mpv: &Mpv, repeat: Repeat, stop_after: bool) {
 
 /// Playback ended: drop what only applies to it.
 pub fn finished(app: &AppState) {
-    TUNING.lock().unwrap().sleep = None;
-    TUNING.lock().unwrap().stop_after = false;
-    *STATE.lock().unwrap() = None;
+    app.controls.tuning.lock().unwrap().sleep = None;
+    app.controls.tuning.lock().unwrap().stop_after = false;
+    *app.controls.state.lock().unwrap() = None;
     app.emit(CoreEvent::PlaybackState(None));
 }
 
 /// Apply a [`Tune`] to the running player.
 pub async fn apply(app: &AppState, mpv: &Mpv, cmd: Tune) -> Result<()> {
     match cmd {
-        Tune::Volume { value } => set_volume(mpv, value).await?,
+        Tune::Volume { value } => set_volume(app, mpv, value).await?,
         Tune::VolumeBy { delta } => {
-            let now = mpv.get_property("volume").await.ok().and_then(|v| v.as_f64()).or(TUNING.lock().unwrap().volume).unwrap_or(100.0);
-            set_volume(mpv, now + delta).await?;
+            let now = mpv.get_property("volume").await.ok().and_then(|v| v.as_f64()).or(app.controls.tuning.lock().unwrap().volume).unwrap_or(100.0);
+            set_volume(app, mpv, now + delta).await?;
         }
         Tune::Mute { on } => {
             let now = mpv.get_property("mute").await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
             let muted = on.unwrap_or(!now);
             mpv.set_property("mute", muted).await?;
-            TUNING.lock().unwrap().muted = muted;
+            app.controls.tuning.lock().unwrap().muted = muted;
         }
         Tune::Speed { value } => set_speed(mpv, value).await?,
         Tune::SpeedBy { delta } => {
             let now = mpv.get_property("speed").await.ok().and_then(|v| v.as_f64()).unwrap_or(1.0);
             set_speed(mpv, now + delta).await?;
         }
-        Tune::Repeat { mode } => set_repeat(mpv, mode).await,
-        Tune::CycleRepeat => set_repeat(mpv, repeat().next()).await,
-        Tune::Chapter { index } => jump_chapter(mpv, index as i64).await?,
+        Tune::Repeat { mode } => set_repeat(app, mpv, mode).await,
+        Tune::CycleRepeat => set_repeat(app, mpv, repeat(app).next()).await,
+        Tune::Chapter { index } => jump_chapter(app, mpv, index as i64).await?,
         Tune::ChapterBy { delta } => {
-            let state = playback_state().ok_or_else(|| anyhow!("Nothing is playing"))?;
+            let state = playback_state(app).ok_or_else(|| anyhow!("Nothing is playing"))?;
             let current = state.chapter.map(|c| c as i64).unwrap_or(if delta > 0 { -1 } else { state.chapters.len() as i64 });
-            jump_chapter(mpv, current + delta).await?;
+            jump_chapter(app, mpv, current + delta).await?;
         }
         Tune::SleepOff => set_sleep(app, None),
-        Tune::SleepMinutes { minutes } => set_sleep(app, Some(minutes_timer(minutes))),
+        Tune::SleepMinutes { minutes } => set_sleep(app, Some(minutes_timer(app, minutes))),
         Tune::SleepEndOfItem => set_sleep(app, Some(Sleep::EndOfItem)),
         Tune::CycleSleep => {
-            let next = match TUNING.lock().unwrap().sleep {
-                None => Some(minutes_timer(SLEEP_PRESETS[0])),
+            let next = match app.controls.tuning.lock().unwrap().sleep {
+                None => Some(minutes_timer(app, SLEEP_PRESETS[0])),
                 Some(Sleep::Minutes { ends_at_ms, .. }) => {
                     // The preset at or above what is left, then the one after it.
                     let left = ((ends_at_ms - now_ms()).max(0) as f64 / 60_000.0).ceil() as u32;
                     match SLEEP_PRESETS.iter().position(|p| *p >= left) {
-                        Some(i) if i + 1 < SLEEP_PRESETS.len() => Some(minutes_timer(SLEEP_PRESETS[i + 1])),
+                        Some(i) if i + 1 < SLEEP_PRESETS.len() => Some(minutes_timer(app, SLEEP_PRESETS[i + 1])),
                         _ => Some(Sleep::EndOfItem),
                     }
                 }
@@ -270,14 +284,14 @@ pub async fn apply(app: &AppState, mpv: &Mpv, cmd: Tune) -> Result<()> {
     Ok(())
 }
 
-fn minutes_timer(minutes: u32) -> Sleep {
-    Sleep::Minutes { id: NEXT_TIMER.fetch_add(1, Ordering::Relaxed), ends_at_ms: now_ms() + minutes as i64 * 60_000 }
+fn minutes_timer(app: &AppState, minutes: u32) -> Sleep {
+    Sleep::Minutes { id: app.controls.next_timer.fetch_add(1, Ordering::Relaxed), ends_at_ms: now_ms() + minutes as i64 * 60_000 }
 }
 
-async fn set_volume(mpv: &Mpv, value: f64) -> Result<()> {
+async fn set_volume(app: &AppState, mpv: &Mpv, value: f64) -> Result<()> {
     let v = value.clamp(0.0, 130.0).round();
     mpv.set_property("volume", v).await?;
-    TUNING.lock().unwrap().volume = Some(v);
+    app.controls.tuning.lock().unwrap().volume = Some(v);
     Ok(())
 }
 
@@ -285,33 +299,33 @@ async fn set_speed(mpv: &Mpv, value: f64) -> Result<()> {
     Ok(mpv.set_property("speed", (value.clamp(0.25, 4.0) * 100.0).round() / 100.0).await?)
 }
 
-async fn set_repeat(mpv: &Mpv, mode: Repeat) {
+async fn set_repeat(app: &AppState, mpv: &Mpv, mode: Repeat) {
     let stop_after = {
-        let mut t = TUNING.lock().unwrap();
+        let mut t = app.controls.tuning.lock().unwrap();
         t.repeat = mode;
         t.stop_after
     };
     apply_repeat(mpv, mode, stop_after).await;
 }
 
-async fn jump_chapter(mpv: &Mpv, index: i64) -> Result<()> {
-    let state = playback_state().ok_or_else(|| anyhow!("Nothing is playing"))?;
+async fn jump_chapter(app: &AppState, mpv: &Mpv, index: i64) -> Result<()> {
+    let state = playback_state(app).ok_or_else(|| anyhow!("Nothing is playing"))?;
     let chapter = usize::try_from(index).ok().and_then(|i| state.chapters.get(i)).ok_or_else(|| anyhow!("No such chapter"))?;
     Ok(mpv.seek_absolute(chapter.time_ms as f64 / 1000.0).await?)
 }
 
 fn set_sleep(app: &AppState, sleep: Option<Sleep>) {
-    TUNING.lock().unwrap().sleep = sleep;
+    app.controls.tuning.lock().unwrap().sleep = sleep;
     if let Some(Sleep::Minutes { id, ends_at_ms }) = sleep {
         let app = app.clone();
         let wait = Duration::from_millis((ends_at_ms - now_ms()).max(0) as u64);
-        crate::runtime().spawn(async move {
+        app.clone().runtime().spawn(async move {
             tokio::time::sleep(wait).await;
-            let due = matches!(TUNING.lock().unwrap().sleep, Some(Sleep::Minutes { id: current, .. }) if current == id);
+            let due = matches!(app.controls.tuning.lock().unwrap().sleep, Some(Sleep::Minutes { id: current, .. }) if current == id);
             if due {
-                TUNING.lock().unwrap().sleep = None;
+                app.controls.tuning.lock().unwrap().sleep = None;
                 app.toast("Sleep timer: playback stopped");
-                crate::player::control(crate::player::Control::Stop);
+                crate::player::control(&app, crate::player::Control::Stop);
                 refresh(&app);
             }
         });
@@ -321,9 +335,9 @@ fn set_sleep(app: &AppState, sleep: Option<Sleep>) {
 /// Publish the shared state again after a control changed the process-wide parts of it.
 fn refresh(app: &AppState) {
     let state = {
-        let mut guard = STATE.lock().unwrap();
+        let mut guard = app.controls.state.lock().unwrap();
         let Some(state) = guard.as_mut() else { return };
-        let (repeat, sleep) = global_parts();
+        let (repeat, sleep) = global_parts(app);
         state.repeat = repeat;
         state.sleep = sleep;
         state.clone()
@@ -331,8 +345,8 @@ fn refresh(app: &AppState) {
     app.emit(CoreEvent::PlaybackState(Some(Box::new(state))));
 }
 
-fn global_parts() -> (Repeat, Option<SleepState>) {
-    let t = TUNING.lock().unwrap();
+fn global_parts(app: &AppState) -> (Repeat, Option<SleepState>) {
+    let t = app.controls.tuning.lock().unwrap();
     let sleep = t.sleep.map(|s| match s {
         Sleep::Minutes { ends_at_ms, .. } => SleepState { mode: "minutes".into(), ends_at_ms: Some(ends_at_ms) },
         Sleep::EndOfItem => SleepState { mode: "endOfItem".into(), ends_at_ms: None },
@@ -466,14 +480,13 @@ impl Tracker {
         self.diag.recovered_from_ms = ms;
     }
 
-    fn view(&self) -> PlaybackState {
+    fn view(&self, (repeat, sleep): (Repeat, Option<SleepState>)) -> PlaybackState {
         let chapters = if self.mpv_chapters.is_empty() { self.plex_chapters.clone() } else { self.mpv_chapters.clone() };
         let chapter = if !self.mpv_chapters.is_empty() {
             self.mpv_chapter.and_then(|c| usize::try_from(c).ok())
         } else {
             chapters.iter().rposition(|c| c.time_ms <= self.position_ms)
         };
-        let (repeat, sleep) = global_parts();
         PlaybackState {
             volume: self.volume,
             muted: self.muted,
@@ -492,13 +505,13 @@ impl Tracker {
         if !urgent && self.last_emit.elapsed() < Duration::from_secs(1) {
             return;
         }
-        let state = self.view();
+        let state = self.view(global_parts(app));
         if self.emitted.as_ref() == Some(&state) {
             return;
         }
         self.last_emit = Instant::now();
         self.emitted = Some(state.clone());
-        *STATE.lock().unwrap() = Some(state.clone());
+        *app.controls.state.lock().unwrap() = Some(state.clone());
         app.emit(CoreEvent::PlaybackState(Some(Box::new(state))));
     }
 }
@@ -584,15 +597,15 @@ mod tests {
         assert!(t.on_property("paused-for-cache", &json!(true)));
         assert!(t.on_property("hwdec-current", &json!("videotoolbox")));
         assert!(!t.on_property("time-pos", &json!(1.0)));
-        let v = t.view();
+        let v = t.view((Repeat::Off, None));
         assert_eq!((v.volume, v.muted), (80.0, true));
         assert_eq!(v.diagnostics.buffered_secs, Some(12.3));
         assert_eq!(v.diagnostics.dropped_frames, 3);
         assert_eq!(v.diagnostics.hwdec.as_deref(), Some("videotoolbox"));
         assert!(v.diagnostics.buffering);
         t.new_item(&[]);
-        assert_eq!(t.view().diagnostics.dropped_frames, 0);
-        assert_eq!(t.view().diagnostics.connection.map(|c| c.kind), Some("local".into()));
+        assert_eq!(t.view((Repeat::Off, None)).diagnostics.dropped_frames, 0);
+        assert_eq!(t.view((Repeat::Off, None)).diagnostics.connection.map(|c| c.kind), Some("local".into()));
     }
 
     #[test]
@@ -604,12 +617,12 @@ mod tests {
         ];
         t.new_item(&plex);
         t.on_time(70_000);
-        let v = t.view();
+        let v = t.view((Repeat::Off, None));
         assert_eq!(v.chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Opening", "Chapter 2"]);
         assert_eq!(v.chapter, Some(1));
         t.on_property("chapter-list", &json!([{"title": "A", "time": 0.0}, {"title": "", "time": 30.5}, {"title": "C", "time": 90.0}]));
         t.on_property("chapter", &json!(2));
-        let v = t.view();
+        let v = t.view((Repeat::Off, None));
         assert_eq!(v.chapters.len(), 3);
         assert_eq!(v.chapters[1], ChapterView { title: "Chapter 2".into(), time_ms: 30_500 });
         assert_eq!(v.chapter, Some(2));

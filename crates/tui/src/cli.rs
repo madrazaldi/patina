@@ -309,6 +309,7 @@ impl Cx {
     fn new() -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let core = AppState::new(Arc::new(CliSink(tx)), tokio::runtime::Handle::current());
+        crate::keep(&core);
         Self { core, rx }
     }
 
@@ -476,7 +477,7 @@ pub async fn run(command: Command) -> Result<()> {
         }
         // The download list is local, so it works offline and before sign-in.
         Command::Downloads { action: None, out } => {
-            let list = downloads::list();
+            let list = downloads::list(&core);
             if out.json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             }
@@ -819,7 +820,7 @@ async fn policy(core: &AppState, action: Option<PolicyAction>, out: Output) -> R
         Some(PolicyAction::Run { wait }) => {
             report(&smart::reconcile(core).await?, out)?;
             if wait {
-                wait_for_downloads().await;
+                wait_for_downloads(core).await;
             }
         }
     }
@@ -840,10 +841,10 @@ fn report(r: &smart::Report, out: Output) -> Result<()> {
 }
 
 /// Stay while downloads are queued or running.
-async fn wait_for_downloads() {
+async fn wait_for_downloads(core: &patina_core::state::AppState) {
     let mut last = String::new();
     loop {
-        let busy = downloads::list().iter().filter(|d| matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
+        let busy = downloads::list(core).iter().filter(|d| matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
         if busy == 0 {
             return;
         }
@@ -1020,7 +1021,7 @@ async fn play_until_stopped(cx: &mut Cx) -> Result<()> {
             e = cx.rx.recv() => e,
             _ = tokio::signal::ctrl_c() => {
                 // Stop mpv too, or it keeps playing after the command exits.
-                player::shutdown();
+                player::shutdown(&cx.core);
                 println!();
                 println!("  stopped at {}", format::clock_ms(last_pos));
                 return Ok(());

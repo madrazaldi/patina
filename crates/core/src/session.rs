@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result, anyhow};
 use patina_plex::{PlexServer, PlexTv, Resource, User, connect_resource};
 
-use crate::images;
 use crate::state::{AppState, ServerView, Session, Stage, UserView};
 
 fn tv(app: &AppState, token: Option<String>) -> Result<PlexTv> {
@@ -155,7 +154,6 @@ async fn activate(app: &AppState, session: Session) -> Result<()> {
     let sections = session.server.sections().await.context("loading libraries")?;
     app.update_settings(|s| s.auth.account_id = Some(account));
     app.set_connected(true);
-    images::set_server(Some(session.server.clone()));
     *app.pending.lock().unwrap() = None;
     app.set_session(Some(session), sections.into_iter().filter(|d| !d.hidden).collect());
     app.set_stage(Stage::Ready);
@@ -198,22 +196,21 @@ pub async fn switch_user(app: &AppState, uuid: &str, pin: Option<&str>) -> Resul
     app.update_settings(|s| s.auth.account_id = user.uuid.clone().or_else(|| Some(crate::offline::digest(&token))));
     // The previous user's listener must not outlive their session, even if signing in as the new one fails.
     crate::live::stop(app);
-    forget_account();
+    forget_account(app);
     app.set_session(None, Vec::new());
     run(app, sign_in(app, token)).await;
     Ok(())
 }
 
 pub fn sign_out(app: &AppState) {
-    crate::player::control(crate::player::Control::Stop);
+    crate::player::control(app, crate::player::Control::Stop);
     crate::live::stop(app);
     app.update_settings(|s| {
         s.auth.token = None;
         s.auth.account_id = None;
         s.server = Default::default();
     });
-    images::set_server(None);
-    forget_account();
+    forget_account(app);
     *app.pending.lock().unwrap() = None;
     app.set_session(None, Vec::new());
     app.set_stage(Stage::Login);
@@ -221,9 +218,9 @@ pub fn sign_out(app: &AppState) {
 
 /// Drop what the previous user's tokens opened: Seerr's session and connections to their
 /// other servers.
-fn forget_account() {
-    crate::seerr::reset();
-    crate::servers::clear();
+fn forget_account(app: &AppState) {
+    crate::seerr::reset(app);
+    crate::servers::clear(app);
 }
 
 pub struct NewPin {

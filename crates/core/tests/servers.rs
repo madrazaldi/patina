@@ -305,14 +305,14 @@ async fn a_playback_failure_is_not_retried_on_another_server() {
     // Connecting to the same server again keeps the failure on offer.
     failure::record(&app, report());
     app.set_session(app.session(), vec![]);
-    assert!(failure::current().is_some());
+    assert!(failure::current(&app).is_some());
 
     // Another server: its rating key "112" is a different item, so the failure is dropped.
     app.set_session(other.session(), vec![]);
-    assert!(failure::current().is_none());
+    assert!(failure::current(&app).is_none());
     assert!(failure::recover(&app, Recover::Retry).is_err());
 
     // Alpha's playback failing late, after the switch, is not offered on Beta either.
     failure::record(&app, report());
-    assert!(failure::current().is_none());
+    assert!(failure::current(&app).is_none());
 }

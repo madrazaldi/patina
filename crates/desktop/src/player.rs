@@ -23,22 +23,23 @@ use crate::store::{Panel, store};
 use crate::theme;
 
 /// Send a remote-control command to the running player.
-fn send(c: Control) {
-    let _guard = patina_core::runtime().enter();
-    player::control(c);
+fn send(c: Control, cx: &App) {
+    let app = core(cx);
+    let _guard = crate::core::runtime().enter();
+    player::control(&app, c);
 }
 
 /// Edit the running queue.
 fn edit(c: QueueCommand, cx: &App) {
     let app = core(cx);
-    let _guard = patina_core::runtime().enter();
+    let _guard = crate::core::runtime().enter();
     player::queue(app, c);
 }
 
 /// Change volume, speed, repeat, chapter or the sleep timer.
 fn tune(c: Tune, cx: &App) {
     let app = core(cx);
-    let _guard = patina_core::runtime().enter();
+    let _guard = crate::core::runtime().enter();
     player::tune(&app, c);
 }
 
@@ -217,7 +218,7 @@ impl Bar {
         if duration > 0 {
             self.scrub = Some(ms as f32 / duration as f32);
         }
-        send(Control::SeekTo(ms as f64 / 1000.));
+        send(Control::SeekTo(ms as f64 / 1000.), cx);
         self.seek_gen += 1;
         let generation = self.seek_gen;
         cx.spawn(async move |this, cx| {
@@ -377,7 +378,7 @@ impl Bar {
                             .when(!sub.is_empty(), |d| d.child(div().text_color(theme.muted_foreground).child(format!(" · {sub}")))),
                     ),
             )
-            .child(Button::new("play-next").outline().small().label("Play now").on_click(|_, _, _| send(Control::Next)))
+            .child(Button::new("play-next").outline().small().label("Play now").on_click(|_, _, cx| send(Control::Next, cx)))
             .child(Button::new("stop-after").ghost().small().label("Stop after this").on_click(|_, _, cx| edit(QueueCommand::StopAfter { on: true }, cx)))
             .into_any_element()
     }
@@ -470,8 +471,8 @@ impl Render for Bar {
             .flex_none()
             .items_center()
             .gap_1()
-            .child(ghost("np-prev", IconName::SkipBack, "Previous").disabled(np.queue_pos == 0).on_click(|_, _, _| send(Control::Previous)))
-            .child(ghost("np-back", IconName::RotateCcw, "Back 10 seconds").on_click(|_, _, _| send(Control::SeekRelative(-10.))))
+            .child(ghost("np-prev", IconName::SkipBack, "Previous").disabled(np.queue_pos == 0).on_click(|_, _, cx| send(Control::Previous, cx)))
+            .child(ghost("np-back", IconName::RotateCcw, "Back 10 seconds").on_click(|_, _, cx| send(Control::SeekRelative(-10.), cx)))
             .child(
                 Button::new("np-play")
                     .primary()
@@ -480,10 +481,10 @@ impl Render for Bar {
                     .rounded(px(999.))
                     .icon(if np.paused { IconName::Play } else { IconName::Pause })
                     .tooltip(if np.paused { "Play" } else { "Pause" })
-                    .on_click(|_, _, _| send(Control::TogglePause)),
+                    .on_click(|_, _, cx| send(Control::TogglePause, cx)),
             )
-            .child(ghost("np-stop", IconName::Square, "Stop").on_click(|_, _, _| send(Control::Stop)))
-            .child(ghost("np-next", IconName::SkipForward, "Next").disabled(np.queue_pos + 1 >= np.queue_len).on_click(|_, _, _| send(Control::Next)));
+            .child(ghost("np-stop", IconName::Square, "Stop").on_click(|_, _, cx| send(Control::Stop, cx)))
+            .child(ghost("np-next", IconName::SkipForward, "Next").disabled(np.queue_pos + 1 >= np.queue_len).on_click(|_, _, cx| send(Control::Next, cx)));
 
         let chips = playback.as_ref().map(|ps| chips(ps, now_ms())).unwrap_or_default();
         let live_badge = badge(status, cx).when(np.live, |d| d.border_color(tint.opacity(0.4)).bg(tint.opacity(0.1)).text_color(tint));
@@ -586,7 +587,7 @@ pub fn failure_banner(_window: &mut Window, cx: &mut App) -> AnyElement {
     let recover = |action: Recover| {
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             let app = core(cx);
-            let _guard = patina_core::runtime().enter();
+            let _guard = crate::core::runtime().enter();
             if let Err(e) = failure::recover(&app, action) {
                 crate::store::error(cx, message(&e));
             }
@@ -696,7 +697,7 @@ pub fn resume_banner(_window: &mut Window, cx: &mut App) -> AnyElement {
                         .gap_1p5()
                         .child(Button::new("resume-saved").primary().small().label("Resume").on_click(move |_, _, cx| {
                             let app = core(cx);
-                            let _guard = patina_core::runtime().enter();
+                            let _guard = crate::core::runtime().enter();
                             match ops::playback::resume_saved(&app) {
                                 Ok(()) => clear(cx),
                                 Err(e) => crate::store::error(cx, message(&e)),
@@ -1103,9 +1104,9 @@ impl Render for LyricsPanel {
                                 .text_color(if on { theme.foreground } else { text3 })
                                 .cursor_pointer()
                                 .hover(|s| if on { s } else { s.text_color(text2) })
-                                .on_click(cx.listener(move |this, _, _, _| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.held_until = None;
-                                    send(Control::SeekTo(ms as f64 / 1000.));
+                                    send(Control::SeekTo(ms as f64 / 1000.), cx);
                                 })),
                             None => row.text_color(text3),
                         }
