@@ -78,9 +78,12 @@ nonisolated private struct ProgressPayload: Decodable {
 
 /// A command's arguments: a JSON object. `nil` values are left out.
 public nonisolated struct Args: Encodable, Sendable, ExpressibleByDictionaryLiteral {
+    public typealias Key = String
+    public typealias Value = (any Encodable & Sendable)?
+
     fileprivate var pairs: [(String, any Encodable & Sendable)]
 
-    public init(dictionaryLiteral elements: (String, (any Encodable & Sendable)?)...) {
+    public init(dictionaryLiteral elements: (Key, Value)...) {
         pairs = elements.compactMap { key, value in value.map { (key, $0) } }
     }
 
@@ -94,7 +97,7 @@ public nonisolated struct Args: Encodable, Sendable, ExpressibleByDictionaryLite
         if let value { pairs.append((key, value)) }
     }
 
-    private struct Key: CodingKey {
+    private struct Name: CodingKey {
         var stringValue: String
         var intValue: Int? { nil }
         init(stringValue: String) { self.stringValue = stringValue }
@@ -102,9 +105,9 @@ public nonisolated struct Args: Encodable, Sendable, ExpressibleByDictionaryLite
     }
 
     public func encode(to encoder: any Encoder) throws {
-        var c = encoder.container(keyedBy: Key.self)
+        var c = encoder.container(keyedBy: Name.self)
         for (key, value) in pairs {
-            try c.encode(value, forKey: Key(stringValue: key))
+            try c.encode(value, forKey: Name(stringValue: key))
         }
     }
 
