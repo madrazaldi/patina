@@ -1,2 +1,5 @@
 /target
 .DS_Store
+# The iOS app's Rust core and its bindings: ios/build-core.sh makes them.
+/ios/PatinaKit/Frameworks/
+/ios/PatinaKit/Sources/PatinaFFI/patina_ffi.swift

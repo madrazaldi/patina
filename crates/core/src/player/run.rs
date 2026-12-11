@@ -116,13 +116,23 @@ pub(super) async fn spawn_mpv(
         let _ = old.quit().await;
         old.wait(Duration::from_secs(3)).await;
     }
-    let (mpv, events) = Mpv::spawn(SpawnOptions {
-        program: settings.mpv_program(),
-        extra_args: split_args(&settings.extra_args),
-        http_headers: headers,
-    })
-    .await
-    .context("starting mpv (set its path in Settings → Player if it is not on PATH)")?;
+    let (mpv, events) = match crate::platform::engine() {
+        // The app's own engine, which speaks mpv's IPC.
+        Some(engine) => {
+            let (reader, writer) = engine.open().context("starting the player")?;
+            let (mpv, events) = Mpv::attach(reader, writer);
+            let headers: Vec<Value> = headers.iter().map(|(k, v)| json!(format!("{k}: {v}"))).collect();
+            mpv.set_property("http-header-fields", Value::Array(headers)).await.context("starting the player")?;
+            (mpv, events)
+        }
+        None => Mpv::spawn(SpawnOptions {
+            program: settings.mpv_program(),
+            extra_args: split_args(&settings.extra_args),
+            http_headers: headers,
+        })
+        .await
+        .context("starting mpv (set its path in Settings → Player if it is not on PATH)")?,
+    };
     if !is_current(app, generation) {
         // A newer request arrived while this mpv started: it is not wanted.
         let _ = mpv.quit().await;

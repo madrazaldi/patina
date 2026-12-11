@@ -13,6 +13,7 @@ pub mod live;
 pub mod livetv;
 pub mod lyrics;
 pub mod ops;
+pub mod platform;
 pub mod player;
 pub mod prefs;
 pub mod presence;

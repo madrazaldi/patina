@@ -123,6 +123,9 @@ impl PlayerSettings {
         if !custom.is_empty() {
             return PathBuf::from(custom);
         }
+        if let Some(p) = crate::platform::get() {
+            return p.downloads_dir.clone();
+        }
         directories::UserDirs::new()
             .and_then(|d| d.video_dir().map(|v| v.join("Patina")))
             .unwrap_or_else(|| data_dir().join("downloads"))
@@ -244,6 +247,9 @@ pub fn quality(name: &str) -> Option<&'static Quality> {
 }
 
 pub fn config_dir() -> PathBuf {
+    if let Some(p) = crate::platform::get() {
+        return p.config_dir.clone();
+    }
     if cfg!(windows)
         && let Some(dirs) = directories::ProjectDirs::from("", "", "patina") {
             return dirs.config_dir().to_path_buf();
@@ -258,6 +264,9 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
+    if let Some(p) = crate::platform::get() {
+        return p.cache_dir.clone();
+    }
     directories::ProjectDirs::from("", "", "patina")
         .map(|d| d.cache_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("patina"))
@@ -267,6 +276,9 @@ pub fn data_dir() -> PathBuf {
     // Lets tests and sandboxes keep checkpoints and saved queues out of the real data directory.
     if let Some(dir) = std::env::var_os("PATINA_DATA_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
         return dir;
+    }
+    if let Some(p) = crate::platform::get() {
+        return p.data_dir.clone();
     }
     directories::ProjectDirs::from("", "", "patina")
         .map(|d| d.data_dir().to_path_buf())
@@ -290,7 +302,21 @@ pub fn mpv_config_dir() -> PathBuf {
 }
 
 fn config_file() -> PathBuf {
-    config_dir().join("config.toml")
+    config_dir().join(if json_settings() { "config.json" } else { "config.toml" })
+}
+
+fn json_settings() -> bool {
+    crate::platform::get().is_some_and(|p| p.json_settings)
+}
+
+/// The settings that are secrets, as their key in the platform's secret store.
+const SECRETS: [&str; 3] = ["auth.token", "server.manual_token", "seerr.api_key"];
+
+fn secret_mut<'a>(s: &'a mut Settings, key: &str) -> &'a mut Option<String> {
+    match key {
+        "auth.token" => &mut s.auth.token,
+        _ => &mut s.server.manual_token,
+    }
 }
 
 impl Settings {
@@ -341,6 +367,9 @@ impl Settings {
     fn read_fresh() -> Option<Loaded> {
         let path = config_file();
         let text = std::fs::read_to_string(&path).ok()?;
+        if json_settings() {
+            return Self::read_json(&path, &text);
+        }
         let table: toml::Table = match toml::from_str(&text) {
             Ok(t) => t,
             Err(e) => {
@@ -358,9 +387,60 @@ impl Settings {
         }
     }
 
+    /// `config.json`, with the secrets taken from the platform's store.
+    fn read_json(path: &std::path::Path, text: &str) -> Option<Loaded> {
+        let doc: serde_json::Value = if text.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("ignoring unreadable {}: {e}", path.display());
+                    return None;
+                }
+            }
+        };
+        let client_id_saved = doc.get("client_id").is_some();
+        let mut settings: Settings = match serde_json::from_value(doc) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("ignoring unreadable {}: {e}", path.display());
+                return None;
+            }
+        };
+        if let Some(store) = crate::platform::secrets() {
+            for key in SECRETS {
+                let value = store.get(key);
+                if key == "seerr.api_key" {
+                    settings.seerr.api_key = value.unwrap_or_default();
+                } else {
+                    *secret_mut(&mut settings, key) = value;
+                }
+            }
+        }
+        Some(Loaded { settings, client_id_saved })
+    }
+
     pub fn save(&self) -> anyhow::Result<()> {
         *SETTINGS_CACHE.lock().unwrap() = None;
-        crate::storage::write(&config_file(), toml::to_string_pretty(self)?.as_bytes())
+        if !json_settings() {
+            return crate::storage::write(&config_file(), toml::to_string_pretty(self)?.as_bytes());
+        }
+        // Secrets go to the platform's store and never into the file.
+        let mut file = self.clone();
+        if let Some(store) = crate::platform::secrets() {
+            for key in SECRETS {
+                let value = if key == "seerr.api_key" {
+                    Some(std::mem::take(&mut file.seerr.api_key)).filter(|k| !k.is_empty())
+                } else {
+                    secret_mut(&mut file, key).take()
+                };
+                if store.get(key) != value {
+                    store.set(key, value.as_deref())?;
+                }
+            }
+        }
+        crate::storage::write(&config_file(), serde_json::to_string_pretty(&file)?.as_bytes())
     }
 
     /// Hold an OS lock across the entire read–modify–write transaction.

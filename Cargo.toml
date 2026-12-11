@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/plex", "crates/mpv", "crates/core", "crates/tui", "crates/desktop"]
+members = ["crates/plex", "crates/mpv", "crates/core", "crates/tui", "crates/desktop", "crates/ffi"]
 
 [workspace.package]
 version = "0.2.0"
@@ -28,3 +28,9 @@ uuid = { version = "1", features = ["v4"] }
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# The iOS app's core (ios/build-core.sh). Unstripped so uniffi-bindgen can read the interface;
+# the app's own link strips it.
+[profile.ios]
+inherits = "release"
+strip = false

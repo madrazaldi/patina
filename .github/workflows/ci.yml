@@ -74,6 +74,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-core
+          cache-on-failure: true
+
+      # The Rust core and its Swift bindings (crates/ffi).
+      - name: Build the core
+        run: PROFILE=dev ios/build-core.sh
+
       - name: Swift test
         working-directory: ios/PatinaKit
         run: swift test
@@ -85,12 +98,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-core
+          cache-on-failure: true
+
+      - name: Build the core
+        run: PROFILE=dev ios/build-core.sh
+
+      # The core is built for Apple silicon only, so the simulator build is too.
       - name: Build for the simulator
         working-directory: ios
         run: >
           xcodebuild -project Patina.xcodeproj -scheme Patina
           -destination 'generic/platform=iOS Simulator'
-          CODE_SIGNING_ALLOWED=NO build -quiet
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build -quiet
 
   # Single required check for branch protection.
   ok:

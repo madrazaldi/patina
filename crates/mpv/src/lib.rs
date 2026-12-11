@@ -106,15 +106,18 @@ pub enum Event {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
 
-/// A running mpv instance.
+/// A running mpv instance, or a player that speaks its IPC (see [`Mpv::attach`]).
 pub struct Mpv {
     writer: Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
     pending: Pending,
     next_id: AtomicU64,
-    child: Mutex<Child>,
+    /// The mpv process; none for an attached player.
+    child: Mutex<Option<Child>>,
+    /// Turns true once the IPC stream has ended.
+    closed: tokio::sync::watch::Receiver<bool>,
     /// Only unix leaves a socket file to remove on drop; Windows named pipes vanish with mpv.
     #[cfg_attr(windows, allow(dead_code))]
-    socket: PathBuf,
+    socket: Option<PathBuf>,
 }
 
 impl Mpv {
@@ -152,17 +155,7 @@ impl Mpv {
                 return Err(e);
             }
         };
-        let pending: Pending = Arc::default();
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(read_events(BufReader::new(reader), pending.clone(), tx));
-
-        let mpv = Arc::new(Mpv {
-            writer: Mutex::new(writer),
-            pending,
-            next_id: AtomicU64::new(1),
-            child: Mutex::new(child),
-            socket,
-        });
+        let (mpv, rx) = Self::connected(reader, writer, Some(child), Some(socket));
         if !opts.http_headers.is_empty() {
             let headers: Vec<Value> = opts.http_headers.iter().map(|(k, v)| json!(format!("{k}: {v}"))).collect();
             if let Err(e) = mpv.set_property("http-header-fields", Value::Array(headers)).await {
@@ -172,6 +165,42 @@ impl Mpv {
             }
         }
         Ok((mpv, rx))
+    }
+
+    /// Drive a player that is not an mpv process but answers mpv's JSON IPC: requests are
+    /// written to `writer` one line each, and its replies and events are read from `reader`.
+    /// The iOS app's engine is one. It ends when `reader` does.
+    pub fn attach<R, W>(reader: R, writer: W) -> (Arc<Mpv>, mpsc::UnboundedReceiver<Event>)
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::connected(reader, Box::new(writer), None, None)
+    }
+
+    fn connected<R: AsyncRead + Send + Unpin + 'static>(
+        reader: R,
+        writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        child: Option<Child>,
+        socket: Option<PathBuf>,
+    ) -> (Arc<Mpv>, mpsc::UnboundedReceiver<Event>) {
+        let pending: Pending = Arc::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (closed_tx, closed) = tokio::sync::watch::channel(false);
+        let reading = pending.clone();
+        tokio::spawn(async move {
+            read_events(BufReader::new(reader), reading, tx).await;
+            let _ = closed_tx.send(true);
+        });
+        let mpv = Arc::new(Mpv {
+            writer: Mutex::new(writer),
+            pending,
+            next_id: AtomicU64::new(1),
+            child: Mutex::new(child),
+            closed,
+            socket,
+        });
+        (mpv, rx)
     }
 
     /// Run an mpv command (`["loadfile", url, "replace"]`, ...).
@@ -279,18 +308,29 @@ impl Mpv {
         }
     }
 
-    /// Wait for the process to exit (killing it after `grace`).
+    /// Wait for the process to exit (killing it after `grace`). An attached player is waited
+    /// for until its stream ends, and no longer than `grace`.
     pub async fn wait(&self, grace: Duration) {
         let mut child = self.child.lock().await;
-        if tokio::time::timeout(grace, child.wait()).await.is_err() {
-            let _ = child.kill().await;
+        match child.as_mut() {
+            Some(child) => {
+                if tokio::time::timeout(grace, child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+            }
+            None => {
+                let mut closed = self.closed.clone();
+                let _ = tokio::time::timeout(grace, closed.wait_for(|c| *c)).await;
+            }
         }
     }
 }
 
 impl Drop for Mpv {
     fn drop(&mut self) {
-        remove_socket(&self.socket);
+        if let Some(socket) = &self.socket {
+            remove_socket(socket);
+        }
     }
 }
 
@@ -472,6 +512,36 @@ async fn connect(socket: &PathBuf, child: &mut Child) -> Result<(Reader, Writer)
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    /// A player that only speaks the IPC (like the iOS engine) answers commands and sends
+    /// events through `attach`, and `wait` returns once its stream ends.
+    #[tokio::test]
+    async fn attached_player_answers_commands_and_sends_events() {
+        use tokio::io::AsyncBufReadExt;
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let (our_read, our_write) = tokio::io::split(ours);
+        let (mpv, mut events) = Mpv::attach(our_read, our_write);
+        let player = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(read).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["command"], json!(["get_property", "pause"]));
+            let id = request["request_id"].clone();
+            let reply = json!({ "request_id": id, "error": "success", "data": true });
+            write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            let event = json!({ "event": "property-change", "id": 3, "name": "time-pos", "data": 12.5 });
+            write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+            write.shutdown().await.unwrap();
+        });
+        assert_eq!(mpv.get_property("pause").await.unwrap(), json!(true));
+        assert_eq!(
+            events.recv().await,
+            Some(Event::PropertyChange { id: 3, name: "time-pos".into(), data: json!(12.5) })
+        );
+        player.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), mpv.wait(Duration::from_secs(5))).await.unwrap();
+    }
 
     #[test]
     fn redacts_tokens_in_urls_and_headers() {

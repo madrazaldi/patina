@@ -455,7 +455,14 @@ impl AppState {
     }
 
     pub fn client_info(&self) -> ClientInfo {
-        ClientInfo::new(self.settings.read().unwrap().client_id.clone(), config::PRODUCT, config::VERSION)
+        let mut info = ClientInfo::new(self.settings.read().unwrap().client_id.clone(), config::PRODUCT, config::VERSION);
+        if let Some(d) = crate::platform::get().and_then(|p| p.device.as_ref()) {
+            info.platform = d.platform.clone();
+            info.platform_version = d.platform_version.clone();
+            info.device = d.device.clone();
+            info.device_name = d.device_name.clone();
+        }
+        info
     }
 
     pub fn settings(&self) -> Settings {

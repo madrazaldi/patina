@@ -223,6 +223,8 @@ fn forget_account(app: &AppState) {
     crate::servers::clear(app);
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewPin {
     pub id: i64,
     pub code: String,
