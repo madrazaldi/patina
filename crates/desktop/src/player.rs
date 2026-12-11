@@ -196,7 +196,7 @@ impl Bar {
             seek_gen: 0,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_bounds: Rc::new(Cell::new(Bounds::default())),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             queue: cx.new(|_| QueuePanel::new()),
             lyrics: cx.new(LyricsPanel::new),
             player: cx.new(|cx| PlayerPanel::new(window, cx)),
@@ -1083,7 +1083,7 @@ impl Render for LyricsPanel {
                     .id("lyrics")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
                     .px(px(22.))
                     .when(l.synced, |d| d.py(pad))
@@ -1242,7 +1242,7 @@ impl Render for PlayerPanel {
         let separator = || div().flex_none().h_px().bg(theme.border);
         let chapters = (!ps.chapters.is_empty()).then(|| {
             v_flex().gap_2().child(heading("Chapters", cx)).child(
-                crate::widgets::keep_wheel(v_flex().id("chapters").overflow_y_scroll().track_scroll(&self.chapters), self.chapters.clone())
+                crate::widgets::keep_wheel(v_flex().id("chapters").overflow_y_scroll().restrict_scroll_to_axis().track_scroll(&self.chapters), self.chapters.clone())
                     .mx(px(-4.))
                     .max_h(px(144.))
                     .children(ps.chapters.iter().enumerate().map(|(i, c)| {
@@ -1308,7 +1308,7 @@ impl Render for PlayerPanel {
             .id("player-controls")
             .size_full()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_y_scroll().restrict_scroll_to_axis()
             .p_4()
             .gap_4()
             .child(controls)

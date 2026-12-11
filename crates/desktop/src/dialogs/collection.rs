@@ -1,4 +1,4 @@
-//! "Add to collection": an existing collection of the item's library, or a new one.
+//! "Add to collection": an existing collection of the items' library, or a new one.
 
 use crate::prelude::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -18,7 +18,7 @@ struct Found {
 }
 
 pub struct CollectionDialog {
-    item: Metadata,
+    items: Vec<Metadata>,
     guard: Guard,
     found: Load<Found>,
     name: Entity<InputState>,
@@ -26,14 +26,22 @@ pub struct CollectionDialog {
 }
 
 pub fn open(item: Metadata, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| CollectionDialog::new(item, window, cx));
+    open_many(vec![item], window, cx);
+}
+
+/// Adds several items, all from one library, to a collection at once.
+pub fn open_many(items: Vec<Metadata>, window: &mut Window, cx: &mut App) {
+    if items.is_empty() {
+        return;
+    }
+    let view = cx.new(|cx| CollectionDialog::new(items, window, cx));
     form::show(view, "Add to collection", form::NARROW, window, cx);
 }
 
 impl Modal for CollectionDialog {}
 
 impl CollectionDialog {
-    fn new(item: Metadata, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(items: Vec<Metadata>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("New collection"));
         let subs = vec![cx.subscribe_in(&name, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.create(window, cx),
@@ -41,7 +49,8 @@ impl CollectionDialog {
             _ => {}
         })];
         let app = core(cx);
-        let target = item.clone();
+        let target = items[0].clone();
+        let single = items.len() == 1;
         cx.spawn(async move |this, cx| {
             let result = bg(async move {
                 let server = app.server()?;
@@ -54,7 +63,8 @@ impl CollectionDialog {
                 let section = full.as_ref().and_then(|m| m.library_section_id).or(target.library_section_id);
                 let section = section.ok_or_else(|| anyhow::anyhow!("This item isn't in a library."))?;
                 let lists = server.collections(&section.to_string()).await?;
-                let member = full.map(|m| m.collections.iter().map(|t| t.tag.clone().unwrap_or_default()).collect()).unwrap_or_default();
+                // Membership is only known for a single item.
+                let member = if single { full.map(|m| m.collections.iter().map(|t| t.tag.clone().unwrap_or_default()).collect()).unwrap_or_default() } else { Vec::new() };
                 Ok::<_, anyhow::Error>(Found { lists, member })
             })
             .await;
@@ -67,7 +77,7 @@ impl CollectionDialog {
             .ok();
         })
         .detach();
-        Self { item, guard: Guard::new(cx), found: Load::Loading, name, _subs: subs }
+        Self { items, guard: Guard::new(cx), found: Load::Loading, name, _subs: subs }
     }
 
     fn add(&mut self, collection: Option<String>, title: Option<String>, ok: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -75,9 +85,17 @@ impl CollectionDialog {
         if !self.guard.valid(cx) {
             return;
         }
-        let rk = self.item.rating_key().to_string();
+        let keys: Vec<String> = self.items.iter().map(|m| m.rating_key().to_string()).collect();
         let app = core(cx);
-        store::act(cx, async move { edit::add_to_collection(&app, &rk, collection.as_deref(), title.as_deref()).await }, Some(ok), true);
+        store::act(
+            cx,
+            async move {
+                let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                edit::add_many_to_collection(&app, &refs, collection.as_deref(), title.as_deref()).await
+            },
+            Some(ok),
+            true,
+        );
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -99,7 +117,7 @@ impl Render for CollectionDialog {
             Load::Ready(f) => v_flex()
                 .id("collections")
                 .max_h(px(300.))
-                .overflow_y_scroll()
+                .overflow_y_scroll().restrict_scroll_to_axis()
                 .gap_1()
                 .children(f.lists.iter().enumerate().map(|(i, c)| {
                     let id = c.rating_key().to_string();
@@ -129,7 +147,13 @@ impl Render for CollectionDialog {
         };
         let empty_name = self.name.read(cx).value().trim().is_empty();
         v_flex()
-            .child(form::desc(self.item.full_title(), cx))
+            .child(form::desc(
+                match self.items.as_slice() {
+                    [one] => one.full_title(),
+                    many => format!("{} items", many.len()),
+                },
+                cx,
+            ))
             .child(body)
             .child(
                 h_flex()

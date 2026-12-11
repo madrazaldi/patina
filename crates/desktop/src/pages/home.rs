@@ -274,7 +274,14 @@ impl Render for Home {
             body = body.child(self.customize(&all, &layout, cx));
         }
         if let Load::Failed(e) = &self.hubs {
-            body = body.child(div().px(GUTTER).text_sm().text_color(theme.danger).child(format!("Could not refresh: {e}")));
+            body = body.child(
+                h_flex()
+                    .px(GUTTER)
+                    .gap_3()
+                    .items_center()
+                    .child(div().text_sm().text_color(theme.danger).child(format!("Could not refresh: {e}")))
+                    .child(Button::new("retry-stale").outline().small().label("Retry").on_click(cx.listener(|this, _, _, cx| this.load(cx)))),
+            );
         }
         let rows: Vec<Hub> = all.iter().filter(|h| !Self::is_hidden(&layout, &hub_key(h))).cloned().collect();
         if rows.is_empty() {

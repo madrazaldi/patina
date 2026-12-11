@@ -42,6 +42,20 @@ macro_rules! cmd {
     };
 }
 
+/// How the command modifier reads in a tooltip: ⌘ on macOS, Ctrl+ elsewhere.
+#[cfg(target_os = "macos")]
+macro_rules! cmd_label {
+    ($k:literal) => {
+        concat!("⌘", $k)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! cmd_label {
+    ($k:literal) => {
+        concat!("Ctrl+", $k)
+    };
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(cmd!("k"), CommandPalette, Some(CONTEXT)),
@@ -180,7 +194,7 @@ impl Main {
             let on = matches!(route, Route::Requests | Route::Seerr { .. });
             main = main.child(link("Requests", IconName::Inbox, Route::Requests, on));
         }
-        if !s.downloads.is_empty() {
+        {
             let mut item = link("Downloads", IconName::Download, Route::Downloads, is(Route::Downloads));
             if active_downloads > 0 {
                 item = item.suffix(move |_, _| div().text_xs().text_color(tint).child(active_downloads.to_string()));
@@ -370,8 +384,8 @@ impl Main {
                 cx.notify();
             })))
             .child(div().w_px().h_4().mx_1p5().bg(theme.border))
-            .child(Button::new("back").ghost().small().icon(IconName::ChevronLeft).tooltip("Back (⌘[)").disabled(!can_back).on_click(|_, _, cx| nav::back(cx)))
-            .child(Button::new("forward").ghost().small().icon(IconName::ChevronRight).tooltip("Forward (⌘])").disabled(!can_forward).on_click(|_, _, cx| nav::forward(cx)))
+            .child(Button::new("back").ghost().small().icon(IconName::ChevronLeft).tooltip(concat!("Back (", cmd_label!("["), ")")).disabled(!can_back).on_click(|_, _, cx| nav::back(cx)))
+            .child(Button::new("forward").ghost().small().icon(IconName::ChevronRight).tooltip(concat!("Forward (", cmd_label!("]"), ")")).disabled(!can_forward).on_click(|_, _, cx| nav::forward(cx)))
             .child(
                 div().ml_2().w(px(320.)).child(
                     Input::new(&self.search)
@@ -477,6 +491,9 @@ impl Render for Main {
         }
         self.gate = None;
         self.debug_start(cx);
+        if window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         let content = self.content(window, cx);
         h_flex()
             .size_full()
@@ -489,6 +506,18 @@ impl Render for Main {
                     s.focus(window, cx);
                     s.select_all(window, cx);
                 })
+            }))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                // "/" jumps to search, but only when nothing else (a text field) has focus.
+                let k = &e.keystroke;
+                let plain = !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt;
+                if k.key == "/" && plain && this.focus.is_focused(window) && !window.has_active_dialog(cx) {
+                    cx.stop_propagation();
+                    this.search.update(cx, |s, cx| {
+                        s.focus(window, cx);
+                        s.select_all(window, cx);
+                    })
+                }
             }))
             .on_action(cx.listener(|_, _: &Back, _, cx| nav::back(cx)))
             .on_action(cx.listener(|_, _: &Forward, _, cx| nav::forward(cx)))

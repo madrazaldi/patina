@@ -585,6 +585,15 @@ impl Library {
         .detach();
     }
 
+    fn add_to_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.selection.clone();
+        if items.iter().any(|m| !matches!(m.kind(), "movie" | "show" | "artist" | "album")) {
+            store::error(cx, "Only movies, shows, artists and albums can go in a collection.");
+            return;
+        }
+        crate::dialogs::collection::open_many(items, window, cx);
+    }
+
     fn add_to_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.selection.clone();
         if items.is_empty() {
@@ -854,6 +863,7 @@ impl Library {
         let theme = cx.theme().clone();
         let (busy, n) = (self.bulk.busy, self.selection.len());
         let off = busy || n == 0;
+        let owned = store(cx).read(cx).owned();
         v_flex()
             .flex_none()
             .child(
@@ -874,6 +884,9 @@ impl Library {
                     .child(Button::new("bulk-download").outline().small().label("Download").disabled(off).on_click(cx.listener(|this, _, _, cx| this.run_bulk("download", cx))))
                     .child(Button::new("bulk-watched").outline().small().label("Mark watched").disabled(off).on_click(cx.listener(|this, _, _, cx| this.run_bulk("watched", cx))))
                     .child(Button::new("bulk-playlist").outline().small().label("Add to playlist").disabled(off).on_click(cx.listener(|this, _, window, cx| this.add_to_playlist(window, cx))))
+                    .when(owned, |d| {
+                        d.child(Button::new("bulk-collection").outline().small().label("Add to collection").disabled(off).on_click(cx.listener(|this, _, window, cx| this.add_to_collection(window, cx))))
+                    })
                     .child(div().flex_1())
                     .child(Button::new("bulk-clear").ghost().small().label("Clear selection").disabled(off).on_click(cx.listener(|this, _, _, cx| {
                         this.selection.clear();
@@ -975,7 +988,7 @@ impl Library {
                 .text_center()
                 .text_size(px(10.5))
                 .line_height(px(17.))
-                .font_family("Menlo")
+                .font_family(if cfg!(target_os = "macos") { "Menlo" } else if cfg!(target_os = "windows") { "Consolas" } else { "monospace" })
                 .text_color(theme.muted_foreground)
                 .when(at.is_none(), |d| d.opacity(0.3))
                 .when_some(at, |d, at| {

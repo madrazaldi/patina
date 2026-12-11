@@ -140,7 +140,7 @@ impl Render for MatchDialog {
             Load::Ready(l) => v_flex()
                 .id("matches")
                 .max_h(px(420.))
-                .overflow_y_scroll()
+                .overflow_y_scroll().restrict_scroll_to_axis()
                 .gap_1()
                 .children(l.iter().enumerate().map(|(i, r)| {
                     let pick = r.clone();

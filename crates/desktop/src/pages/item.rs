@@ -843,7 +843,16 @@ impl Render for Item {
             .when_some(match &self.data {
                 Load::Failed(e) => Some(e.clone()),
                 _ => None,
-            }, |d, e| d.child(div().mt_4().text_sm().text_color(theme.danger).child(format!("Could not refresh: {e}"))))
+            }, |d, e| {
+                d.child(
+                    h_flex()
+                        .mt_4()
+                        .gap_3()
+                        .items_center()
+                        .child(div().text_sm().text_color(theme.danger).child(format!("Could not refresh: {e}")))
+                        .child(Button::new("retry-stale").outline().small().label("Retry").on_click(cx.listener(|this, _, _, cx| this.load(cx)))),
+                )
+            })
             .child(h_flex().mt_10().gap_10().items_start().child(summary).children(facts));
         if kind == "collection" && owned && self.server.is_none() {
             body = body.child(self.collection_controls(&item, cx));

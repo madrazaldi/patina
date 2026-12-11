@@ -117,7 +117,7 @@ impl Render for FilterPicker {
         .child(div().h_px().my_1().bg(theme.border))
         .when(all.len() > 12, |d| d.child(div().px_1().pb_1p5().child(Input::new(&self.query).small())))
         .child(
-            v_flex().id("values").max_h(px(320.)).overflow_y_scroll().child(match &self.values {
+            v_flex().id("values").max_h(px(320.)).overflow_y_scroll().restrict_scroll_to_axis().child(match &self.values {
                 Load::Loading => h_flex().justify_center().py_3().child(Spinner::new().small()).into_any_element(),
                 Load::Failed(e) => note(e.clone().into()).into_any_element(),
                 Load::Ready(_) if shown.is_empty() => note("Nothing to choose".into()).into_any_element(),

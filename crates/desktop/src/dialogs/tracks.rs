@@ -211,7 +211,7 @@ impl TrackDialog {
                         .mt_2()
                         .pl_5()
                         .max_h(px(140.))
-                        .overflow_y_scroll()
+                        .overflow_y_scroll().restrict_scroll_to_axis()
                         .text_xs()
                         .children(list.iter().map(|e| div().child(format!("• {e}")))),
                 )

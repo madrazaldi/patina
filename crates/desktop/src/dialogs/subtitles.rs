@@ -166,7 +166,7 @@ impl Render for SubtitleDialog {
             Load::Ready(l) => crate::widgets::rows(cx)
                 .id("subtitles")
                 .max_h(px(420.))
-                .overflow_y_scroll()
+                .overflow_y_scroll().restrict_scroll_to_axis()
                 .children(l.iter().enumerate().map(|(i, s)| {
                     let name = s.display_title.clone().or_else(|| s.title.clone()).unwrap_or_else(|| "Subtitle".into());
                     let detail = [s.provider_title.clone(), s.title.clone().filter(|t| Some(t) != s.display_title.as_ref())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
