@@ -137,6 +137,21 @@ pub struct NowPlaying {
     pub live: bool,
     /// A downloaded file played offline.
     pub local: bool,
+    /// The intro or credits being played, while a skip is on offer.
+    pub marker: Option<SkipMarker>,
+}
+
+/// An intro or credits marker the player can skip.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkipMarker {
+    /// `intro` or `credits`.
+    pub kind: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Skipping moves on to the next item (the final credits with something queued after, or
+    /// "stop after this") rather than seeking past the marker.
+    pub skips_to_next: bool,
 }
 
 /// The running play queue, in play order.

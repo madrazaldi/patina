@@ -30,7 +30,7 @@ use crate::controls::{self, ConnectionInfo, Tracker, Tune};
 use crate::failure::{self, Phase};
 use crate::recovery::{self, Scope, SavedQueue};
 use crate::report::{Op, QueueOp, reporter};
-use crate::state::{AppState, NowPlaying, QueueItem, QueueView};
+use crate::state::{AppState, NowPlaying, QueueItem, QueueView, SkipMarker};
 
 mod edit;
 mod events;
@@ -100,6 +100,7 @@ fn superseded(e: &anyhow::Error) -> bool {
 enum Cmd {
     Queue(QueueCommand),
     Tune(Tune),
+    SkipMarker,
 }
 
 struct RunGuard(AppState);
@@ -287,6 +288,14 @@ pub fn queue(app: AppState, cmd: QueueCommand) {
         }
         (_, QueueCommand::Add { item, .. }) => play(app, PlayRequest { item: *item, ..Default::default() }),
         _ => {}
+    }
+}
+
+/// Skip the intro or credits being played (see [`NowPlaying::marker`]).
+pub fn skip_marker(app: &AppState) {
+    let sender = app.player.commands.lock().unwrap().clone().filter(|tx| !tx.is_closed());
+    if let Some(tx) = sender {
+        let _ = tx.send(Cmd::SkipMarker);
     }
 }
 

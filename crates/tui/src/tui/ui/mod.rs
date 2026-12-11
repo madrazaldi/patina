@@ -464,6 +464,7 @@ mod tests {
             stop_after: false,
             live: false,
             local: false,
+            marker: None,
         };
         assert_eq!(now_playing(&np), "‖ Heat 1:05 / 10:00");
     }

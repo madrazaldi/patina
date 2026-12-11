@@ -313,6 +313,10 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
             player::tune(app, a.get("command")?);
             NONE
         }
+        "skip_marker" => {
+            player::skip_marker(app);
+            NONE
+        }
         "playback_state" => to(controls::playback_state(app)),
         "playback_failure" => to(failure::current(app)),
         "recover_playback" => {

@@ -91,6 +91,7 @@ impl Player {
                 }
                 self.sleep_item = at_end;
             }
+            Cmd::SkipMarker => self.skip_active_marker().await,
         }
         self.tracker.publish(&self.app, true);
     }

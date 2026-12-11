@@ -65,6 +65,52 @@ pub(super) fn media_url(server: &PlexServer, item: &Metadata, media_index: usize
     Ok(Loaded { url: server.url(key)?.to_string(), transcode_session: None })
 }
 
+/// The loadfile option an embedded engine reads (see [`crate::platform::Engine`]): what mpv would
+/// find out by itself, or show in its own window. JSON with `title`, `subtitle`, `artwork`,
+/// `durationMs`, `audioOnly`, `live` and `externalSubtitles` (`url`, `title`, `language`,
+/// `forced`, `hearingImpaired`, `format`), the sidecars that `sub-add` will name by URL.
+pub(super) const ENGINE_HINT: &str = "x-patina-item";
+
+pub(super) fn engine_hint(server: Option<&PlexServer>, item: &Metadata, media_index: usize, audio_only: bool, live: bool, sidecars: bool) -> String {
+    let subtitle = match item.kind() {
+        "episode" => Some(format!("{} · {}", item.grandparent_title.as_deref().unwrap_or(""), item.episode_code())),
+        "track" => Some([item.grandparent_title.as_deref(), item.parent_title.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" — ")),
+        _ => item.year.map(|y| y.to_string()),
+    };
+    let artwork = server.zip(item.poster()).and_then(|(s, p)| s.image_url(p, 600, 600).ok()).map(|u| u.to_string());
+    let externals: Vec<Value> = match (server, sidecars) {
+        (Some(server), true) => part_of(item, media_index)
+            .map(|p| {
+                p.subtitle_streams()
+                    .filter(|s| s.is_external())
+                    .filter_map(|s| {
+                        let url = server.url(s.key.as_deref()?).ok()?;
+                        Some(json!({
+                            "url": url.to_string(),
+                            "title": s.short_label(),
+                            "language": s.language_code,
+                            "forced": s.forced,
+                            "hearingImpaired": s.hearing_impaired,
+                            "format": s.codec.clone().or_else(|| s.format.clone()),
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    json!({
+        "title": item.title(),
+        "subtitle": subtitle,
+        "artwork": artwork,
+        "durationMs": item.duration,
+        "audioOnly": audio_only,
+        "live": live,
+        "externalSubtitles": externals,
+    })
+    .to_string()
+}
+
 /// The state of an item as it starts: from the queue entry alone, since the full item is fetched afterwards.
 pub(super) fn begin(item: &Metadata, uid: u64, media_index: usize, transcode_session: Option<String>) -> Current {
     Current {

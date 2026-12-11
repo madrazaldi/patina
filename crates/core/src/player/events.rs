@@ -28,6 +28,10 @@ impl Player {
         if !opts.iter().any(|(k, _)| *k == "force-media-title") {
             opts.push(("force-media-title", item.full_title()));
         }
+        if crate::platform::embedded() {
+            let hint = engine_hint(Some(&self.server), &item, media_index, self.kind == "audio", self.live, loaded.transcode_session.is_none());
+            opts.push((ENGINE_HINT, hint));
+        }
         match index {
             Some(i) if i < self.entries.len() => self.mpv.loadfile_at(&loaded.url, i, &opts).await?,
             _ => self.mpv.loadfile(&loaded.url, "append", &opts).await?,
@@ -76,8 +80,18 @@ impl Player {
     pub(super) fn publish(&mut self) {
         let pos = self.cur_index().unwrap_or(0);
         let len = self.entries.len();
+        let skips_to_next = self.has_next() || self.stop_after;
         let Some(c) = self.cur.as_mut() else { return };
         c.last_ui = Instant::now();
+        let marker = c.active_marker.as_ref().and_then(|m| {
+            let kind = m.kind.clone().unwrap_or_else(|| "intro".into());
+            Some(SkipMarker {
+                skips_to_next: kind == "credits" && m.is_final && skips_to_next,
+                kind,
+                start_ms: m.start_time_offset?,
+                end_ms: m.end_time_offset?,
+            })
+        });
         self.app.set_now_playing(Some(NowPlaying {
             item: c.item.clone(),
             position_ms: c.time_ms,
@@ -91,6 +105,7 @@ impl Player {
             stop_after: self.stop_after,
             live: self.live,
             local: false,
+            marker,
         }));
     }
 
@@ -263,12 +278,8 @@ impl Player {
                     }
                 }
             }
-            Event::ClientMessage { args } => {
-                if args.first().map(String::as_str) == Some("patina-skip")
-                    && let Some(m) = self.cur.as_ref().and_then(|c| c.active_marker.clone())
-                {
-                    self.skip_marker(&m).await;
-                }
+            Event::ClientMessage { args } if args.first().map(String::as_str) == Some("patina-skip") => {
+                self.skip_active_marker().await;
             }
             _ => {}
         }
@@ -474,6 +485,13 @@ impl Player {
             let what = if is_intro { "intro" } else { "credits" };
             let key = settings.skip_key.trim().to_string();
             let _ = self.mpv.show_text(&format!("Press {key} to skip {what}"), 5000).await;
+        }
+    }
+
+    /// Skip the intro or credits being played, if any.
+    pub(super) async fn skip_active_marker(&mut self) {
+        if let Some(m) = self.cur.as_ref().and_then(|c| c.active_marker.clone()) {
+            self.skip_marker(&m).await;
         }
     }
 

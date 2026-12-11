@@ -34,8 +34,15 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
     let mut tracker = Tracker::new(ConnectionInfo::offline());
     for download in &files {
         let path = download.file.as_deref().ok_or_else(|| anyhow!("Downloaded file is missing"))?;
-        mpv.loadfile(path, "append", &[("force-media-title", download.item.full_title()),
-            ("start", format!("{:.3}", crate::offline::position(download) as f64 / 1000.0))]).await?;
+        let mut opts = vec![
+            ("force-media-title", download.item.full_title()),
+            ("start", format!("{:.3}", crate::offline::position(download) as f64 / 1000.0)),
+        ];
+        if crate::platform::embedded() {
+            let audio_only = queue_kind(&download.item) == "audio";
+            opts.push((ENGINE_HINT, engine_hint(None, &download.item, 0, audio_only, false, false)));
+        }
+        mpv.loadfile(path, "append", &opts).await?;
     }
     mpv.set_property("playlist-pos", 0).await?;
 
@@ -91,6 +98,7 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
                             stop_after: false,
                             live: false,
                             local: true,
+                            marker: None,
                         });
                     }
                     "time-pos" => {

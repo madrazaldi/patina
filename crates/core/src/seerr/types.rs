@@ -89,6 +89,7 @@ impl FromStr for SeerrMediaType {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeerrTitle {
     pub media_type: SeerrMediaType,
     pub tmdb_id: i64,
@@ -109,6 +110,7 @@ pub struct SeerrTitle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeerrSeason {
     pub number: i64,
     pub name: String,
@@ -122,6 +124,7 @@ pub struct SeerrSeason {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeerrRequest {
     pub id: i64,
     pub state: RequestState,
@@ -142,6 +145,7 @@ pub struct SeerrRequest {
 
 /// A title with everything its Seerr page shows. Derefs to the [`SeerrTitle`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeerrDetails {
     #[serde(flatten)]
     pub base: SeerrTitle,
@@ -170,6 +174,7 @@ pub struct SeerrPage<T> {
 
 /// What the signed-in Seerr user may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeerrCan {
     pub request_movie: bool,
     pub request_tv: bool,
@@ -213,6 +218,7 @@ pub struct RequestProfile {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestRootFolder {
     pub path: String,
     pub free_space: Option<f64>,
@@ -220,6 +226,7 @@ pub struct RequestRootFolder {
 
 /// A Radarr or Sonarr server to send a request to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestOptionServer {
     pub id: i64,
     pub name: String,
@@ -232,6 +239,7 @@ pub struct RequestOptionServer {
 
 /// A request to make. Without the optional parts Seerr picks its defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewRequest {
     pub media_type: SeerrMediaType,
     pub tmdb_id: i64,
