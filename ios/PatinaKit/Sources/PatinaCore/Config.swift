@@ -9,7 +9,7 @@ import PlexKit
 public nonisolated enum Config {
     public nonisolated static let PRODUCT = "Patina"
     /// Workspace version of the Rust crates (`[workspace.package] version`); tools/release.sh bumps both.
-    public nonisolated static let VERSION = "0.2.0"
+    public nonisolated static let VERSION = "0.3.0"
 }
 
 /// A settings struct as read from and written to its JSON section: `init(json:)` reads it
