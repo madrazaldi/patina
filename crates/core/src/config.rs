@@ -51,7 +51,8 @@ pub struct AuthSettings {
 pub struct ServerSettings {
     /// `clientIdentifier` of the preferred server.
     pub id: Option<String>,
-    /// Last connection URI that worked, tried first on startup.
+    /// Last connection URI that worked (for reference: every advertised connection is raced on
+    /// startup, so the fastest one wins whether or not it is this one).
     pub last_uri: Option<String>,
     /// Manually configured server (no plex.tv account).
     pub manual_url: Option<String>,
@@ -224,9 +225,22 @@ pub const QUALITIES: &[Quality] = &[
     Quality { id: "1m-480", label: "480p · 1 Mbps", kbps: Some(1000), resolution: "854x480" },
 ];
 
-/// A quality preset by id or label.
+/// A quality preset by id or label, or a resolution shorthand (`4k`, `1080p`, `720p`, `480p`,
+/// `direct`), which picks the highest bitrate at that resolution. Case is ignored.
 pub fn quality(name: &str) -> Option<&'static Quality> {
-    QUALITIES.iter().find(|q| q.id == name || q.label == name)
+    let name = name.trim();
+    if let Some(q) = QUALITIES.iter().find(|q| q.id.eq_ignore_ascii_case(name) || q.label.eq_ignore_ascii_case(name)) {
+        return Some(q);
+    }
+    let id = match name.to_ascii_lowercase().as_str() {
+        "direct" | "direct play" | "max" => "original",
+        "4k" | "2160p" | "uhd" => "40m-4k",
+        "1080p" | "1080" | "fhd" => "20m-1080",
+        "720p" | "720" | "hd" => "4m-720",
+        "480p" | "480" | "sd" => "1m-480",
+        _ => return None,
+    };
+    QUALITIES.iter().find(|q| q.id == id)
 }
 
 pub fn config_dir() -> PathBuf {
@@ -305,7 +319,26 @@ impl Settings {
         }
     }
 
+    /// The saved file, parsed again only when its size or modification time changed, because
+    /// every `AppState::settings()` call reads it.
     fn read() -> Option<Loaded> {
+        let path = config_file();
+        let stamp = std::fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
+        if let Some(stamp) = stamp
+            && let Some((p, s, loaded)) = SETTINGS_CACHE.lock().unwrap().as_ref()
+            && *p == path
+            && *s == stamp
+        {
+            return Some(loaded.clone());
+        }
+        let loaded = Self::read_fresh()?;
+        if let Some(stamp) = stamp {
+            *SETTINGS_CACHE.lock().unwrap() = Some((path, stamp, loaded.clone()));
+        }
+        Some(loaded)
+    }
+
+    fn read_fresh() -> Option<Loaded> {
         let path = config_file();
         let text = std::fs::read_to_string(&path).ok()?;
         let table: toml::Table = match toml::from_str(&text) {
@@ -326,6 +359,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        *SETTINGS_CACHE.lock().unwrap() = None;
         crate::storage::write(&config_file(), toml::to_string_pretty(self)?.as_bytes())
     }
 
@@ -334,7 +368,7 @@ impl Settings {
         let _lock = crate::storage::lock(&config_file())?;
         // Never overwrite an existing unreadable file with defaults.
         let mut latest = if config_file().exists() {
-            Self::read().ok_or_else(|| anyhow::anyhow!("Settings could not be read; the existing file was preserved."))?.settings
+            Self::read_fresh().ok_or_else(|| anyhow::anyhow!("Settings could not be read; the existing file was preserved."))?.settings
         } else { self.clone() };
         f(&mut latest)?;
         latest.save()?;
@@ -343,10 +377,15 @@ impl Settings {
 
 }
 
+#[derive(Clone)]
 struct Loaded {
     settings: Settings,
     client_id_saved: bool,
 }
+
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+static SETTINGS_CACHE: std::sync::Mutex<Option<(PathBuf, Stamp, Loaded)>> = std::sync::Mutex::new(None);
 
 /// Apply only fields actually changed by the front end, preserving other writers' fields.
 pub fn patch<T: Serialize + serde::de::DeserializeOwned>(value: &mut T, patch: serde_json::Value) -> anyhow::Result<()> {
@@ -364,6 +403,19 @@ pub fn patch<T: Serialize + serde::de::DeserializeOwned>(value: &mut T, patch: s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_accepts_ids_labels_and_resolution_shorthands() {
+        assert_eq!(quality("20m-1080").unwrap().id, "20m-1080");
+        assert_eq!(quality("1080p · 20 Mbps").unwrap().id, "20m-1080");
+        assert_eq!(quality("1080p").unwrap().id, "20m-1080");
+        assert_eq!(quality("4K").unwrap().id, "40m-4k");
+        assert_eq!(quality("720p").unwrap().id, "4m-720");
+        assert_eq!(quality("480p").unwrap().id, "1m-480");
+        assert_eq!(quality("original").unwrap().id, "original");
+        assert_eq!(quality("direct").unwrap().id, "original");
+        assert!(quality("1440p").is_none());
+    }
     #[test]
     fn old_settings_and_saved_views_round_trip() {
         let mut settings: Settings = toml::from_str("[ui]\nposter_size = 180\n").unwrap();

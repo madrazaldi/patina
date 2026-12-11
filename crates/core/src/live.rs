@@ -50,7 +50,7 @@ pub fn watch(app: AppState) {
                             return;
                         }
                         let Ok(n) = n else { break };
-                        handle(&app, &n.event, &n.data, &pending, &mut last_sessions);
+                        handle(&app, generation, &n.event, &n.data, &pending, &mut last_sessions);
                     }
                 }
                 Err(e) => tracing::debug!("notifications unavailable: {e}"),
@@ -89,7 +89,7 @@ pub fn listening(app: &AppState) -> bool {
     app.live_task.lock().unwrap().as_ref().is_some_and(|t| !t.is_finished())
 }
 
-fn handle(app: &AppState, event: &str, data: &Value, pending: &Arc<Mutex<Pending>>, last_sessions: &mut Instant) {
+fn handle(app: &AppState, generation: u64, event: &str, data: &Value, pending: &Arc<Mutex<Pending>>, last_sessions: &mut Instant) {
     match event {
         "timeline" => {
             // Items added, updated or deleted in a library. State 5 is "done", 9 "deleted".
@@ -98,7 +98,7 @@ fn handle(app: &AppState, event: &str, data: &Value, pending: &Arc<Mutex<Pending
                 let library = e.get("identifier").and_then(Value::as_str) == Some("com.plexapp.plugins.library");
                 let changed = library && (matches!(state, Some(5 | 9)) || e.get("metadataState").and_then(Value::as_str) == Some("deleted"));
                 if changed {
-                    bump_soon(app, pending, text(e, "sectionID").as_deref(), text(e, "itemID").as_deref());
+                    bump_soon(app, generation, pending, text(e, "sectionID").as_deref(), text(e, "itemID").as_deref());
                 }
             }
         }
@@ -116,10 +116,13 @@ fn handle(app: &AppState, event: &str, data: &Value, pending: &Arc<Mutex<Pending
                     }
                 });
                 if ended && library {
-                    bump_soon(app, pending, section.as_deref(), None);
+                    bump_soon(app, generation, pending, section.as_deref(), None);
                     let app = app.clone();
                     app.clone().spawn(async move {
-                        let _ = crate::session::reload_sections(&app).await;
+                        // Not for a server the app has since left.
+                        if is_current(&app, generation) {
+                            let _ = crate::session::reload_sections(&app).await;
+                        }
                     });
                 }
             }
@@ -132,12 +135,16 @@ fn handle(app: &AppState, event: &str, data: &Value, pending: &Arc<Mutex<Pending
             // Something stopped playing (here or on another device): watch state may have changed.
             for n in entries(data, "PlaySessionStateNotification") {
                 if n.get("state").and_then(Value::as_str) == Some("stopped") {
-                    bump_soon(app, pending, text(n, "librarySectionID").as_deref(), text(n, "ratingKey").as_deref());
+                    bump_soon(app, generation, pending, text(n, "librarySectionID").as_deref(), text(n, "ratingKey").as_deref());
                 }
             }
         }
         _ => {}
     }
+}
+
+fn is_current(app: &AppState, generation: u64) -> bool {
+    app.live_generation.load(Ordering::SeqCst) == generation
 }
 
 /// A string or number field as a string.
@@ -151,7 +158,7 @@ fn text(v: &Value, key: &str) -> Option<String> {
 
 /// Coalesce bursts of changes (a scan adds many items) into one refetch that
 /// names every section and item touched. A change with no section means "anywhere".
-fn bump_soon(app: &AppState, pending: &Arc<Mutex<Pending>>, section: Option<&str>, item: Option<&str>) {
+fn bump_soon(app: &AppState, generation: u64, pending: &Arc<Mutex<Pending>>, section: Option<&str>, item: Option<&str>) {
     {
         let mut p = pending.lock().unwrap();
         p.changes.add(section, item);
@@ -168,7 +175,10 @@ fn bump_soon(app: &AppState, pending: &Arc<Mutex<Pending>>, section: Option<&str
             p.scheduled = false;
             std::mem::take(&mut p.changes)
         };
-        app.bump_with(changes);
+        // The changes belong to the server this listener watched; drop them after a switch.
+        if is_current(&app, generation) {
+            app.bump_with(changes);
+        }
     });
 }
 
@@ -184,7 +194,7 @@ fn entries<'a>(data: &'a Value, key: &str) -> Vec<&'a Value> {
 }
 
 fn activity_view(a: &patina_plex::Activity) -> Option<ServerActivity> {
-    let section = a.context.as_ref().and_then(|c| c.get("librarySectionID"));
+    let section = a.context.as_ref().and_then(|c| text(c, "librarySectionID"));
     Some(ServerActivity {
         uuid: a.uuid.clone()?,
         kind: a.kind.clone().unwrap_or_default(),
@@ -192,7 +202,7 @@ fn activity_view(a: &patina_plex::Activity) -> Option<ServerActivity> {
         subtitle: a.subtitle.clone().filter(|t| !t.is_empty()),
         progress: a.progress.unwrap_or(0),
         cancellable: a.cancellable,
-        section_id: section.map(|id| id.as_str().map(str::to_string).unwrap_or_else(|| id.to_string())),
+        section_id: section,
     })
 }
 
@@ -212,6 +222,19 @@ mod tests {
         assert_eq!(c.items, ["10", "11"]);
         c.add(None, Some("12"));
         assert!(c.all, "a change without a section could be anywhere");
+    }
+
+    #[test]
+    fn activity_section_ignores_null_and_reads_numbers() {
+        let of = |context: Value| {
+            let a: patina_plex::Activity =
+                serde_json::from_value(json!({"uuid": "u", "type": "library.update.section", "Context": context})).unwrap();
+            activity_view(&a).unwrap().section_id
+        };
+        assert_eq!(of(json!({"librarySectionID": null})), None);
+        assert_eq!(of(json!({"librarySectionID": 3})).as_deref(), Some("3"));
+        assert_eq!(of(json!({"librarySectionID": "4"})).as_deref(), Some("4"));
+        assert_eq!(of(json!({})), None);
     }
 
     #[test]

@@ -323,14 +323,14 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
         downloads::assign(&plan.assign)?;
     }
     let playing = app.now_playing().filter(|n| n.local).and_then(|n| n.item.rating_key);
-    for id in &plan.remove {
-        // A file being played is cleaned up on a later round.
-        if all.iter().any(|d| &d.id == id && playing.as_deref() == d.item.rating_key.as_deref()) {
-            continue;
-        }
-        downloads::remove(app, id);
-        report.removed += 1;
-    }
+    // A file being played is cleaned up on a later round.
+    let remove: Vec<String> = plan
+        .remove
+        .iter()
+        .filter(|id| !all.iter().any(|d| &d.id == *id && playing.as_deref() == d.item.rating_key.as_deref()))
+        .cloned()
+        .collect();
+    report.removed += downloads::remove_many(app, &remove);
     let mut by_policy: Vec<(&str, Vec<Metadata>)> = Vec::new();
     for (policy, rating_key) in &plan.add {
         let Some(item) = items.iter().flat_map(|(_, l)| l).find(|m| m.rating_key() == rating_key) else { continue };

@@ -506,11 +506,29 @@ fn path() -> PathBuf {
     config::config_dir().join("playback-prefs.json")
 }
 
+/// The saved rules. Parsed again only when the file's size or modification time changes,
+/// because building a queue asks once per item.
 fn load() -> Vec<Entry> {
-    storage::read_json(&path()).unwrap_or_else(|e| {
+    type Stamp = (Option<std::time::SystemTime>, u64);
+    static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, Stamp, Vec<Entry>)>> = std::sync::Mutex::new(None);
+    let path = path();
+    let stamp = std::fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
+    if let Some(stamp) = stamp
+        && let Some((p, s, entries)) = CACHE.lock().unwrap().as_ref()
+        && *p == path
+        && *s == stamp
+    {
+        return entries.clone();
+    }
+    let entries: Vec<Entry> = storage::read_json(&path).unwrap_or_else(|e| {
         tracing::error!("playback preferences: {e:#}");
         Vec::new()
-    })
+    });
+    match stamp {
+        Some(stamp) => *CACHE.lock().unwrap() = Some((path, stamp, entries.clone())),
+        None => *CACHE.lock().unwrap() = None,
+    }
+    entries
 }
 
 fn in_scope<'a>(entries: &'a [Entry], scope: &'a Scope) -> impl Iterator<Item = &'a Entry> {

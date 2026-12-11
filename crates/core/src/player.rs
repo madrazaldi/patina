@@ -751,7 +751,7 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
             Some(cmd) = commands.recv() => {
                 p.on_command(cmd).await;
                 p.emit_queue();
-                p.persist_queue();
+                p.persist_queue().await;
             }
             Some(msg) = internal.recv() => p.on_internal(msg).await,
             _ = ticker.tick() => p.tick().await,
@@ -764,7 +764,7 @@ async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, generation:
     if at_end && controls::repeat() == controls::Repeat::Off {
         let _ = recovery::clear_queue(&scope);
     } else {
-        p.persist_queue();
+        p.persist_queue().await;
     }
     if let Some(c) = p.cur.take() {
         let completed = c.reached_end;
@@ -892,22 +892,26 @@ impl Player {
         });
     }
 
-    /// Save the local position of the playing item and the queue around it.
-    fn checkpoint(&mut self) {
+    /// Save the local position of the playing item and the queue around it. The locked,
+    /// synced write runs on a blocking thread; waiting for it keeps saves in order.
+    async fn checkpoint(&mut self) {
         if !self.reports() {
             return;
         }
         let (Some(scope), Some(c)) = (&self.scope, self.cur.as_mut()) else { return };
         c.checkpoint_at = Instant::now();
         if c.time_ms > 0
-            && let Some(rk) = c.item.rating_key.as_deref()
-            && let Err(e) = recovery::save_checkpoint(scope, rk, c.time_ms, c.duration_ms)
+            && let Some(rk) = c.item.rating_key.clone()
         {
-            tracing::debug!("could not save the playback position: {e:#}");
+            let (scope, time, duration) = (scope.clone(), c.time_ms, c.duration_ms);
+            let saved = tokio::task::spawn_blocking(move || recovery::save_checkpoint(&scope, &rk, time, duration)).await;
+            if let Ok(Err(e)) = saved {
+                tracing::debug!("could not save the playback position: {e:#}");
+            }
         }
     }
 
-    fn persist_queue(&self) {
+    async fn persist_queue(&self) {
         if !self.reports() {
             return;
         }
@@ -924,7 +928,8 @@ impl Player {
             position_ms: c.time_ms,
             quality: Some(self.quality.id.to_string()),
         };
-        if let Err(e) = recovery::save_queue(scope, queue) {
+        let scope = scope.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || recovery::save_queue(&scope, queue)).await {
             tracing::debug!("could not save the queue: {e:#}");
         }
     }
@@ -957,8 +962,8 @@ impl Player {
                         {
                             self.report(c, if paused { TimelineState::Paused } else { TimelineState::Playing });
                         }
-                        self.checkpoint();
-                        self.persist_queue();
+                        self.checkpoint().await;
+                        self.persist_queue().await;
                     }
                 }
                 "eof-reached" => {
@@ -1138,7 +1143,7 @@ impl Player {
         {
             self.report(c, TimelineState::Playing);
         }
-        self.persist_queue();
+        self.persist_queue().await;
         if index + 1 == self.entries.len() {
             self.extend_from_plex();
         }
@@ -1184,7 +1189,7 @@ impl Player {
             self.publish();
         }
         if checkpoint_due {
-            self.checkpoint();
+            self.checkpoint().await;
         }
     }
 
@@ -1196,7 +1201,7 @@ impl Player {
         if let Some(session) = &c.transcode_session {
             reporter().send(self.server.clone(), Op::PingTranscode(session.clone()));
         }
-        self.persist_queue();
+        self.persist_queue().await;
     }
 
     /// An item ended (or was left). Never waits for Plex: the reports go to the worker.
@@ -1336,7 +1341,7 @@ impl Player {
                     self.app.error(format!("Could not change the queue: {e:#}"));
                 }
                 self.emit_queue();
-                self.persist_queue();
+                self.persist_queue().await;
             }
             Internal::Added { uids, queue } => {
                 let Some(mc) = queue else { return };

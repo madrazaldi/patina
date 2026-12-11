@@ -57,7 +57,8 @@ pub fn set_server(server: Option<PlexServer>) {
 pub fn download_poster(id: &str) -> Option<(Vec<u8>, &'static str)> {
     let path = crate::downloads::poster(id)?;
     let bytes = std::fs::read(&path).ok()?;
-    Some((bytes, sniff(&path)))
+    let ctype = sniff_bytes(&bytes);
+    Some((bytes, ctype))
 }
 
 fn cache_path(server: Option<&PlexServer>, source: &str, w: u32, h: u32) -> PathBuf {
@@ -76,10 +77,16 @@ pub async fn cached_file(source: &str, w: u32, h: u32) -> Option<PathBuf> {
 
 /// A server path or absolute URL resized to fit `w`×`h`, with its content type.
 pub async fn fetch(source: &str, w: u32, h: u32) -> Option<(Vec<u8>, String)> {
+    let server = SERVER.read().unwrap().clone();
+    fetch_on(server, source, w, h).await
+}
+
+/// Like [`fetch`], resized by `server` (another server of the account, say), through the same
+/// disk cache, request sharing and concurrency limit.
+pub async fn fetch_on(server: Option<PlexServer>, source: &str, w: u32, h: u32) -> Option<(Vec<u8>, String)> {
     if source.is_empty() {
         return None;
     }
-    let server = SERVER.read().unwrap().clone();
     let path = cache_path(server.as_ref(), source, w, h);
     if let Some(hit) = read_cached(&path).await {
         return Some(hit);
@@ -109,7 +116,8 @@ pub async fn fetch(source: &str, w: u32, h: u32) -> Option<(Vec<u8>, String)> {
 async fn read_cached(path: &Path) -> Option<(Vec<u8>, String)> {
     let bytes = tokio::fs::read(path).await.ok().filter(|b| !b.is_empty())?;
     touch_if_stale(path);
-    Some((bytes, sniff(path).into()))
+    let ctype = sniff_bytes(&bytes).into();
+    Some((bytes, ctype))
 }
 
 /// Mark an old entry as used just now, off the request path.
@@ -181,8 +189,15 @@ fn note_written(bytes: u64) {
     }
     WRITTEN.store(0, Ordering::Relaxed);
     crate::runtime().spawn_blocking(|| {
+        // Cleared even if the prune panics, so pruning never stops for good.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                PRUNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done;
         prune_dir(&CACHE, SystemTime::now(), MAX_AGE, BUDGET_BYTES);
-        PRUNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -193,7 +208,12 @@ pub fn sniff(path: &Path) -> &'static str {
         use std::io::Read;
         let _ = f.read(&mut head);
     }
-    match head {
+    sniff_bytes(&head)
+}
+
+/// The content type of image bytes already in memory.
+pub fn sniff_bytes(bytes: &[u8]) -> &'static str {
+    match bytes {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
         [b'R', b'I', b'F', b'F', ..] => "image/webp",
         [b'G', b'I', b'F', ..] => "image/gif",
