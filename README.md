@@ -251,7 +251,7 @@ patina-tui libraries                library sections
 patina-tui ls <key|/path>           an item's children, or any Plex path
 patina-tui search <query> [--all-servers]
                                     --all-servers: one line per title with each server's copy and quality
-patina-tui pick [--kind movie|show|any] [--watched] [--max-minutes N] [--genre G]… [--content-rating R]…
+patina-tui pick [--kind movie|show|any] [--watched] [--min-minutes N] [--max-minutes N] [--genre G]… [--content-rating R]…
           [--library id|name]… [--year-from Y] [--year-to Y] [--min-rating N] [-n COUNT] [--exclude KEYS]
                                     random candidates to watch; --exclude skips earlier picks
 patina-tui continue                 continue watching
@@ -351,7 +351,7 @@ cargo run -p patina-tui -- search --all-servers ember
 python3 tools/mock_seerr.py --media /path/to/media --port 5055 --pending
 ```
 
-Debug builds of the desktop app (`cargo run -p patina-desktop`) also accept `PATINA_ROUTE=/item/100` (also `/pick`, `/search`, `/library/1` and so on; opens a page) and `PATINA_PLAY=<ratingKey>` (starts playback).
+Debug builds of the desktop app (`cargo run -p patina-desktop`) also accept `PATINA_ROUTE=/item/100` (also `/pick`, `/search?q=…`, `/library/1` and so on; opens a page) and `PATINA_PLAY=<ratingKey>` (starts playback).
 
 ## Releasing
 

@@ -155,6 +155,12 @@ impl Main {
         self.debug_done = true;
         let info = &store(cx).read(cx).info;
         let (route, play) = (info.debug_route.clone(), info.debug_play.clone());
+        if let Some(text) = route.as_deref().and_then(|r| nav::query(r, "q")) {
+            store(cx).update(cx, |s, cx| {
+                s.search = text.into();
+                cx.notify();
+            });
+        }
         if let Some(route) = route.as_deref().and_then(Route::parse) {
             nav::push(route, cx);
         }

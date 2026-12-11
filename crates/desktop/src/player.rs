@@ -1119,7 +1119,8 @@ impl Render for LyricsPanel {
 
 // The player panel ---------------------------------------------------------------
 
-const SPEEDS: [f64; 6] = [0.5, 0.75, 1., 1.25, 1.5, 2.];
+/// The README promises 0.25x to 4x, as the terminal client and mpv allow.
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
 const SLEEPS: [u32; 5] = [15, 30, 45, 60, 90];
 
 /// "12 min" or "40s" until the sleep timer ends.

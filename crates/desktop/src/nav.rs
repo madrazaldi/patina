@@ -45,8 +45,10 @@ impl Route {
         Self::Browse { path: path.into(), title: title.into() }
     }
 
-    /// "/item/100" style paths (`PATINA_ROUTE` in debug builds).
+    /// "/item/100" style paths (`PATINA_ROUTE` in debug builds). A query (`/search?q=…`) is
+    /// ignored here; see [`query`].
     pub fn parse(path: &str) -> Option<Self> {
+        let path = path.split_once('?').map_or(path, |(p, _)| p);
         let parts: Vec<&str> = path.split('/').collect();
         let a = parts.get(1).copied().unwrap_or("");
         let b = parts.get(2).copied().filter(|s| !s.is_empty()).map(str::to_string);
@@ -186,5 +188,51 @@ impl Nav {
             self.stack.drain(..drop);
             self.index -= drop;
         }
+    }
+}
+
+/// A parameter of a `PATINA_ROUTE` path's query, decoded: `q` of `/search?q=blade+runner`.
+pub fn query(path: &str, name: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == name).then(|| decode(v))
+    })
+}
+
+fn decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn parses_routes_with_a_query() {
+        assert!(matches!(Route::parse("/search?q=blade+runner"), Some(Route::Search)));
+        assert_eq!(query("/search?q=blade+runner", "q").as_deref(), Some("blade runner"));
+        assert_eq!(query("/search?x=1&q=caf%C3%A9%20au%2", "q").as_deref(), Some("café au%2"));
+        assert_eq!(query("/search", "q"), None);
     }
 }

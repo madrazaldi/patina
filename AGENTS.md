@@ -52,7 +52,7 @@ To release, run `tools/release.sh 0.2.0` on a clean `main` (it bumps `version` i
 
 - **Core state.** A front end builds `AppState` with its `EventSink`. `AppState` holds the session, settings and player state. Its setters store a value and then emit a `CoreEvent` (`stage`, `session`, `now-playing`, `queue`, `activities`, `revision` (optionally preceded by `changes`, the sections and items it covers), `toast`, `downloads`, `sessions-changed`, ...) to the sink.
 - **TUI sink.** `TuiSink` (`crates/tui/src/tui/mod.rs`) sends each event into the UI loop as `Msg::Core(event)`. The CLI has its own sink in `cli.rs`.
-- **Shared config.** The desktop app and the TUI read and write the same `config.toml` and `downloads.json`, and may run at the same time (cross-process `flock` locks on `<file>.lock`, atomic replacement). `update_settings` re-reads the file before saving. TUI-only settings go in `Settings.tui`; the `ui` section is GUI-only.
+- **Shared config.** The desktop app and the TUI read and write the same `config.toml` and `downloads.json`, and may run at the same time (cross-process `flock` locks on a sibling file with the extension swapped for `.lock`, such as `config.lock` and `downloads.lock`; atomic replacement). `update_settings` re-reads the file before saving. TUI-only settings go in `Settings.tui`; the `ui` section is GUI-only.
 - **Lenient deserialization** (`crates/plex/src/de.rs`). Plex changes scalar types between endpoints and versions (string vs number, bool vs `0`/`1`). Put new numeric, bool, string or ID fields through `de::opt_*` / `de::boolean`, and single-or-list arrays through `one_or_many`. Otherwise one odd field fails the whole response.
 
 ### Desktop app (`crates/desktop/src`)

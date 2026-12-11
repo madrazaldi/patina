@@ -158,6 +158,7 @@ pub struct PickArgs {
     /// Longest running time in minutes (a film, or one episode of a show).
     #[arg(long)]
     max_minutes: Option<u32>,
+    /// Shortest running time in minutes.
     #[arg(long)]
     min_minutes: Option<u32>,
     /// Genre; repeat for several (any of them).

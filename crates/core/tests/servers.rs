@@ -14,6 +14,16 @@ use patina_core::{AppState, CoreEvent, EventSink, servers, undo};
 use patina_plex::{ClientInfo, MetadataOptions, PlexServer, PlexTv, Resource};
 use serde_json::json;
 
+/// The Python interpreter for the mock servers: `python3`, or `python` where only that exists (Windows).
+fn python() -> &'static str {
+    static FOUND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let works = |name: &str| Command::new(name).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        if works("python3") { "python3" } else { "python" }
+    })
+}
+
+
 struct Mock {
     child: Child,
     url: String,
@@ -28,7 +38,7 @@ impl Mock {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py");
         let media = tempfile::tempdir().unwrap();
         std::fs::write(media.path().join("movie.mkv"), vec![42u8; 1024]).unwrap();
-        let mut child = Command::new("python3")
+        let mut child = Command::new(python())
             .arg(script)
             .args(["--port", "0", "--name", name, "--machine", machine, "--seed", &seed.to_string()])
             .args(extra)
