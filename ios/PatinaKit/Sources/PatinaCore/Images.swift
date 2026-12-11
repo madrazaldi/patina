@@ -227,7 +227,7 @@ public enum Images {
         var got: (Data, String)?
         if let s, !isAbsolute {
             got = (try? await s.image(source, width: w, height: h)).map { ($0.0, $0.1 ?? "") }
-        } else if let s, isAbsolute, source.contains("plex.tv") || source.contains("plex.direct") {
+        } else if let s, isAbsolute, isPlexArtwork(source) {
             // Let the server resize external Plex artwork too, falling back to a direct fetch.
             if let r = try? await s.image(source, width: w, height: h) {
                 got = (r.0, r.1 ?? "")
@@ -239,6 +239,14 @@ public enum Images {
         }
         guard let (bytes, ctype) = got, !bytes.isEmpty else { return nil }
         return (bytes, ctype.hasPrefix("image/") ? ctype : "image/jpeg")
+    }
+
+    /// Whether an absolute image URL is Plex's own artwork (plex.tv or a server's plex.direct
+    /// name), judged by its host rather than anywhere in the URL.
+    nonisolated static func isPlexArtwork(_ source: String) -> Bool {
+        guard var host = URL(string: source)?.host?.lowercased() else { return false }
+        while host.hasSuffix(".") { host.removeLast() }
+        return host == "plex.tv" || host.hasSuffix(".plex.tv") || host.hasSuffix(".plex.direct")
     }
 
     private static func direct(_ session: URLSession, _ url: String) async -> (Data, String)? {

@@ -198,7 +198,9 @@ final class BackgroundTransfer: Transfer {
                     }
                 }
                 let resumed = started()?.resumed ?? false
-                try Self.place(stage.body, job.partial, append: !resumed && offset > 0)
+                // Off the main actor: a multi-gigabyte copy and sync would freeze the app.
+                let body = stage.body, partial = job.partial, append = !resumed && offset > 0
+                try await Task.detached(priority: .utility) { try Self.place(body, partial, append: append) }.value
                 stage.clear()
                 let received = (try? FileManager.default.attributesOfItem(atPath: job.partial.path)[.size] as? Int) ?? 0
                 if let total, total != received { throw CoreError("Download ended before the complete file arrived.") }
@@ -241,7 +243,9 @@ final class BackgroundTransfer: Transfer {
             }
             hooks.progress(relay.received(job.id, offset: base))
             do {
-                try await Task.sleep(for: .milliseconds(250))
+                // Wakes early when the task answers, finishes or fails, so a finished body is
+                // placed at once; the nap still bounds how late a pause or progress is seen.
+                try await relay.nap(job.id, 250)
             } catch {
                 await pause()
                 throw error
@@ -294,8 +298,15 @@ nonisolated final class Relay: NSObject, URLSessionDownloadDelegate, Sendable {
         var error: (any Error)?
     }
 
+    /// News of a task for `nap`: a waiting loop, or a note that news came while none waited.
+    struct Signal {
+        var pending = false
+        var waiter: CheckedContinuation<Void, Never>?
+    }
+
     let paths: Paths
     private let flights = Mutex<[String: Flight]>([:])
+    private let signals = Mutex<[String: Signal]>([:])
     private let eventsDelivered = Mutex<(@Sendable () -> Void)?>(nil)
 
     init(_ paths: Paths) {
@@ -340,6 +351,53 @@ nonisolated final class Relay: NSObject, URLSessionDownloadDelegate, Sendable {
         return await withCheckedContinuation { done in task.cancel { done.resume(returning: $0) } }
     }
 
+    /// Tell a loop napping on `id` that something happened (or note it for the next nap).
+    func poke(_ id: String) {
+        let waiter = signals.withLock { s -> CheckedContinuation<Void, Never>? in
+            if let w = s[id]?.waiter {
+                s[id]?.waiter = nil
+                return w
+            }
+            s[id, default: Signal()].pending = true
+            return nil
+        }
+        waiter?.resume()
+    }
+
+    /// Wait for `poke(id)`, or return at once if news came since the last wait.
+    private func news(_ id: String) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                let now = signals.withLock { s -> Bool in
+                    if s[id]?.pending == true {
+                        s[id]?.pending = false
+                        return true
+                    }
+                    s[id, default: Signal()].waiter = c
+                    return false
+                }
+                if now { c.resume() }
+            }
+        } onCancel: {
+            poke(id)
+        }
+    }
+
+    /// Sleep up to `ms`, ending early when the delegate hears news of the task. Throws only
+    /// when the caller is cancelled.
+    func nap(_ id: String, _ ms: Int) async throws {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { try? await Task.sleep(for: .milliseconds(ms)) }
+            group.addTask { await self.news(id) }
+            await group.next()
+            group.cancelAll()
+        }
+        signals.withLock { s in
+            if s[id]?.waiter == nil && s[id]?.pending == false { s[id] = nil }
+        }
+        try Task.checkCancellation()
+    }
+
     func onEventsDelivered(_ completion: @escaping @Sendable () -> Void) {
         eventsDelivered.withLock { $0 = completion }
     }
@@ -350,10 +408,13 @@ nonisolated final class Relay: NSObject, URLSessionDownloadDelegate, Sendable {
     ) {
         guard let id = downloadTask.taskDescription else { return }
         let response = downloadTask.response as? HTTPURLResponse
-        flights.withLock { f in
+        let first = flights.withLock { f -> Bool in
             f[id]?.written = Int(totalBytesWritten)
-            if let response { f[id]?.response = response }
+            guard let response, f[id]?.response == nil else { return false }
+            f[id]?.response = response
+            return true
         }
+        if first { poke(id) }
     }
 
     func urlSession(
@@ -385,6 +446,7 @@ nonisolated final class Relay: NSObject, URLSessionDownloadDelegate, Sendable {
         } catch {
             flights.withLock { $0[id]?.error = TransferError("writing the file: \(errorText(error))", retry: false) }
         }
+        poke(id)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
@@ -396,6 +458,7 @@ nonisolated final class Relay: NSObject, URLSessionDownloadDelegate, Sendable {
         // Cancelled by `cancel`, which already stopped tracking it.
         if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
         flights.withLock { $0[id]?.error = error }
+        poke(id)
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

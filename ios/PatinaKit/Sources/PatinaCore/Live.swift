@@ -152,11 +152,15 @@ public enum Live {
         pending.changes.add(section, item)
         if pending.scheduled { return }
         pending.scheduled = true
+        // The listener that collected these may be replaced (another server, signing out)
+        // before the refetch is due; its changes are then about a library no longer shown.
+        let generation = app.liveGeneration
         app.spawn {
             try? await Task.sleep(for: .milliseconds(1500))
             pending.scheduled = false
             let changes = pending.changes
             pending.changes = Changes()
+            guard app.liveGeneration == generation else { return }
             app.bumpWith(changes)
         }
     }

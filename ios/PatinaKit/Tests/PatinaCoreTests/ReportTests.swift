@@ -38,6 +38,8 @@ private final class Fake {
     var sink: Report.Sink<String> {
         Report.Sink { [self] _, op in
             try await Task.sleep(for: hang ? .seconds(3600) : .milliseconds(delay))
+            // A cut-off request never lands, even if its answer was already on its way.
+            try Task.checkCancellation()
             if fail > 0 {
                 fail -= 1
                 throw CoreError("boom")
@@ -52,6 +54,9 @@ private final class Fake {
 }
 
 private let fast = Report.Config(timeoutMs: 200, attempts: 4, backoffMs: 10)
+/// For tests about failures rather than timeouts: on a busy CI runner the main actor can be
+/// held for longer than `fast`'s timeout, which would count as an extra failed attempt.
+private let patient = Report.Config(timeoutMs: 5_000, attempts: 4, backoffMs: 10)
 
 private func isStop(_ op: Report.Op, at time: Int? = nil) -> Bool {
     if case .timeline(let u) = op { return u.state == .stopped && (time == nil || u.timeMs == time) }
@@ -135,7 +140,7 @@ private func isStop(_ op: Report.Op, at time: Int? = nil) -> Bool {
 
     @Test func theFinalStopSurvivesFailures() async {
         let fake = Fake(1, 2)
-        let reporter = fake.reporter(fast)
+        let reporter = fake.reporter(patient)
         reporter.send("s", update("1", .stopped, 42_000))
         #expect(await reporter.flush(5000))
         #expect(fake.seen.count == 1)

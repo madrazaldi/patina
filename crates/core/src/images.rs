@@ -138,7 +138,7 @@ async fn download(server: Option<&PlexServer>, source: &str, w: u32, h: u32) -> 
     let is_absolute = source.starts_with("http://") || source.starts_with("https://");
     let (bytes, ctype) = match (server, is_absolute) {
         (Some(server), false) => server.image(source, w, h).await.ok().map(|(b, c)| (b, c.unwrap_or_default())),
-        (Some(server), true) if source.contains("plex.tv") || source.contains("plex.direct") => {
+        (Some(server), true) if is_plex_artwork(source) => {
             // Let the server resize external Plex artwork too, falling back to a direct fetch.
             match server.image(source, w, h).await {
                 Ok((b, c)) => Some((b, c.unwrap_or_default())),
@@ -153,6 +153,15 @@ async fn download(server: Option<&PlexServer>, source: &str, w: u32, h: u32) -> 
     }
     let ctype = if ctype.starts_with("image/") { ctype } else { "image/jpeg".to_string() };
     Some((bytes, ctype))
+}
+
+/// Whether an absolute image URL is Plex's own artwork (plex.tv or a server's plex.direct
+/// name), judged by its host rather than anywhere in the URL.
+fn is_plex_artwork(source: &str) -> bool {
+    let Ok(url) = url::Url::parse(source) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "plex.tv" || host.ends_with(".plex.tv") || host.ends_with(".plex.direct")
 }
 
 async fn direct(url: &str) -> Option<(Vec<u8>, String)> {
@@ -348,6 +357,16 @@ impl<V> Drop for Forget<V> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plex_artwork_is_judged_by_host() {
+        assert!(is_plex_artwork("https://metadata-static.plex.tv/a/b.jpg"));
+        assert!(is_plex_artwork("https://plex.tv/x.png"));
+        assert!(is_plex_artwork("https://1-2-3-4.abc.plex.direct:32400/photo"));
+        assert!(!is_plex_artwork("https://example.com/plex.tv.jpg"));
+        assert!(!is_plex_artwork("https://notplex.tv/x.png"));
+        assert!(!is_plex_artwork("https://plex.direct.example.com/x.png"));
+    }
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
 

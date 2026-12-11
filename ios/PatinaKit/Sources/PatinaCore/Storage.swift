@@ -38,6 +38,10 @@ public enum Storage {
 
     /// Write `bytes` to a unique private (0600) temporary file next to `path` and move it
     /// into place, so readers see the old or the new file and never half of one.
+    ///
+    /// Nonisolated, so large or off-main writers (the download relay) call it from their own
+    /// queue. The JSON transactions below stay on the main actor on purpose: that is what keeps
+    /// two read-modify-writes of one file from interleaving, and their files are small.
     public nonisolated static func write(_ path: URL, _ bytes: Data) throws {
         let parent = path.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -49,10 +53,11 @@ public enum Storage {
             var off = 0
             while off < buf.count {
                 let n = Foundation.write(fd, buf.baseAddress! + off, buf.count - off)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 off += n
             }
-            return fsync(fd) == 0
+            return retryingEINTR { fsync(fd) } == 0
         }
         close(fd)
         guard ok else {
@@ -66,8 +71,17 @@ public enum Storage {
         }
         let dir = open(parent.path, O_RDONLY)
         if dir >= 0 {
-            fsync(dir)
+            _ = retryingEINTR { fsync(dir) }
             close(dir)
+        }
+    }
+
+    /// Run a system call again while a signal interrupts it.
+    private nonisolated static func retryingEINTR(_ call: () -> Int32) -> Int32 {
+        while true {
+            let r = call()
+            if r == -1 && errno == EINTR { continue }
+            return r
         }
     }
 

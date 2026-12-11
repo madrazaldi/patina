@@ -13,11 +13,12 @@
 	<array>
 		<string>io.github.madrazaldi.patina.smart-downloads</string>
 	</array>
-	<!-- Plex servers on the local network are plain http, and remote ones may use their own certificates. -->
+	<!-- Plex servers on the local network are plain http (by IP address, which ATS never checks,
+	     or by a .local or single-label name). Remote servers use https, such as Plex's plex.direct
+	     names. A global NSAllowsArbitraryLoads beside NSAllowsLocalNetworking is ignored since
+	     iOS 10, so it only hid how narrow the exception really is. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
