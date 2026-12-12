@@ -5,7 +5,7 @@
 use crate::prelude::*;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Undo};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -24,7 +24,7 @@ use crate::nav::{self, Nav, Route, nav};
 use crate::store::{StoreEvent, store};
 use crate::{actions, pages, palette, player, theme};
 
-actions!(patina, [CommandPalette, Undo, FocusSearch, Back, Forward, CloseOverlays, ToggleSidebar]);
+actions!(patina, [CommandPalette, FocusSearch, Back, Forward, CloseOverlays, ToggleSidebar]);
 
 const CONTEXT: &str = "PatinaShell";
 
@@ -56,6 +56,9 @@ macro_rules! cmd_label {
     };
 }
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(cmd!("k"), CommandPalette, Some(CONTEXT)),
@@ -66,6 +69,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(cmd!("b"), ToggleSidebar, Some(CONTEXT)),
         KeyBinding::new("escape", CloseOverlays, Some(CONTEXT)),
     ]);
+    #[cfg(target_os = "macos")]
+    macos::init(cx);
+}
+
+pub fn refresh(cx: &mut App) {
+    store(cx).update(cx, |s, cx| s.refresh(cx));
+    let app = core(cx);
+    crate::store::act(cx, async move { session::reload_sections(&app).await }, None, false);
 }
 
 /// Identifies the toast of an undo entry.
@@ -91,6 +102,12 @@ impl Main {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let shared = store(cx);
         let subs = vec![
+            // History and the player retain controls after they leave the focus tree.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.focus.focus(window, cx);
+                }
+            }),
             cx.observe_in(&shared, window, |this, store, window, cx| {
                 // Keep the search box in step when another view clears the query.
                 let text = store.read(cx).search.clone();
@@ -423,11 +440,7 @@ impl Main {
             .bg(theme.danger.opacity(0.08))
             .text_color(theme.muted_foreground)
             .child("Connection lost. Reconnecting… Saved results and downloads remain available.")
-            .child(Button::new("retry-connection").outline().small().label("Retry").on_click(|_, _, cx| {
-                store(cx).update(cx, |s, cx| s.refresh(cx));
-                let app = core(cx);
-                crate::store::act(cx, async move { session::reload_sections(&app).await }, None, false);
-            }))
+            .child(Button::new("retry-connection").outline().small().label("Retry").on_click(|_, _, cx| refresh(cx)))
     }
 
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
@@ -491,17 +504,20 @@ impl Render for Main {
             let s = store(cx).read(cx);
             (matches!(s.stage, Stage::Ready) && s.session.is_some(), s.connected)
         };
+        if window.focused(cx).is_none() && !window.has_active_dialog(cx) {
+            self.focus.focus(window, cx);
+        }
         if !ready {
             let gate = self.gate.get_or_insert_with(|| cx.new(|cx| Gate::new(window, cx))).clone();
-            return div().size_full().child(gate).into_any_element();
+            let shell = div().size_full().track_focus(&self.focus).child(gate);
+            #[cfg(target_os = "macos")]
+            let shell = macos::playback(shell, cx);
+            return shell.into_any_element();
         }
         self.gate = None;
         self.debug_start(cx);
-        if window.focused(cx).is_none() {
-            self.focus.focus(window, cx);
-        }
         let content = self.content(window, cx);
-        h_flex()
+        let shell = h_flex()
             .size_full()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -525,8 +541,8 @@ impl Render for Main {
                     })
                 }
             }))
-            .on_action(cx.listener(|_, _: &Back, _, cx| nav::back(cx)))
-            .on_action(cx.listener(|_, _: &Forward, _, cx| nav::forward(cx)))
+            .when(nav(cx).read(cx).can_back(), |d| d.on_action(|_: &Back, _, cx| nav::back(cx)))
+            .when(nav(cx).read(cx).can_forward(), |d| d.on_action(|_: &Forward, _, cx| nav::forward(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.collapsed = !this.collapsed;
                 cx.notify();
@@ -538,7 +554,10 @@ impl Render for Main {
                 })
             }))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), |_, _, cx| nav::back(cx))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), |_, _, cx| nav::forward(cx))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), |_, _, cx| nav::forward(cx));
+        #[cfg(target_os = "macos")]
+        let shell = macos::commands(shell, cx);
+        shell
             .bg(cx.theme().colors.sidebar)
             .child(self.sidebar(window, cx))
             .child(
