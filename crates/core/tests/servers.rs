@@ -342,6 +342,14 @@ async fn several_servers_read_as_one_library() {
     let keys: std::collections::HashSet<String> = titles.iter().map(|t| xsearch::group_key(&t.item)).collect();
     assert_eq!(keys.len(), titles.len());
 
+    // After connecting to the other server, the first one's titles are the ones with a tag.
+    set_session(&app, self::app(&beta, &[&alpha]).session());
+    let page = unified::library(&app, patina_plex::MediaType::Movie, Sort::Title, false, 0, 100).await.unwrap();
+    assert!(page.titles.iter().any(|t| t.item.server_id() == Some("alpha-one")));
+    assert!(page.titles.iter().all(|t| t.item.server_id() != Some("beta-one")));
+    let episode = patina_core::discovery::random_episode(&app, Some("alpha-one"), Some("500")).await.unwrap();
+    assert_eq!(episode.server_id(), Some("alpha-one"));
+
     let going = unified::continue_watching(&app, 10).await.unwrap();
     assert!(!going.is_empty());
     assert!(!unified::recently_added(&app, 10).await.unwrap().is_empty());

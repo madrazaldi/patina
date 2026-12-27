@@ -230,7 +230,8 @@ pub(crate) fn fits(app: &AppState, id: &str, size: u64) -> bool {
 
 /// Remember the real size of a download that did not fit, so it is not queued again until it does.
 pub(crate) fn over_budget(d: &Download, size: u64) {
-    tracing::info!("“{}” is {size} bytes, more than the storage budget has left", d.item.full_title());
+    // Logs end up in reports, which name no titles.
+    tracing::info!("a download is {size} bytes, more than the storage budget has left");
     if let Err(e) = update(|saved| {
         saved.sizes.insert(d.id.clone(), size);
         while saved.sizes.len() > 500 {
@@ -402,11 +403,6 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
         notify(app);
     }
     Ok(report)
-}
-
-/// Whether a round is waiting to run.
-pub fn reconcile_pending(app: &AppState) -> bool {
-    app.smart.pending.load(Ordering::SeqCst)
 }
 
 /// How many downloads turned out bigger than the budget had room for.

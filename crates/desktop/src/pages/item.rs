@@ -187,6 +187,8 @@ pub struct Item {
     extra: Vec<Hub>,
     children: Option<Entity<Children>>,
     media_index: usize,
+    /// `media_index` was chosen by hand, which overrules the recommended copy.
+    version_picked: bool,
     /// The item whose preferred version was asked for.
     version_of: String,
     expanded: bool,
@@ -214,6 +216,7 @@ impl Item {
             extra: Vec::new(),
             children: None,
             media_index: 0,
+            version_picked: false,
             version_of: String::new(),
             expanded: false,
             watchlisted: None,
@@ -494,7 +497,7 @@ impl Item {
         let progress = item.progress();
         let left = format::remaining(item);
         let watched = item.is_watched();
-        let media_index = self.media_index;
+        let media_index = self.version_picked.then_some(self.media_index);
         let icon = |id: &'static str, icon: IconName, tip: &str| Button::new(id).outline().large().icon(icon).named(tip.to_string());
         let mut row = h_flex().mt_6().flex_wrap().items_center().gap_2();
         if format::can_play(item) {
@@ -509,12 +512,12 @@ impl Item {
                         _ if progress.is_some() => "Resume".into(),
                         _ => "Play".into(),
                     })
-                    .on_click(move |_, _, cx| actions::play_with(&it, PlayOptions { media_index: Some(media_index), ..Default::default() }, cx)),
+                    .on_click(move |_, _, cx| actions::play_with(&it, PlayOptions { media_index, ..Default::default() }, cx)),
             );
             if progress.is_some() {
                 let it = item.clone();
                 row = row.child(Button::new("from-start").outline().large().icon(IconName::RotateCcw).label("From start").on_click(move |_, _, cx| {
-                    actions::play_with(&it, PlayOptions { resume: false, media_index: Some(media_index), ..Default::default() }, cx)
+                    actions::play_with(&it, PlayOptions { resume: false, media_index, ..Default::default() }, cx)
                 }));
             }
             if item.is_container() {
@@ -706,6 +709,7 @@ impl Item {
             col = col.children(streams::pickers(item, self.media_index, move |i, cx| {
                 me.update(cx, |p, cx| {
                     p.media_index = i;
+                    p.version_picked = true;
                     cx.notify();
                 })
                 .ok();

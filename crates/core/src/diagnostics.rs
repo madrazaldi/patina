@@ -201,11 +201,23 @@ fn secrets_of(app: &AppState) -> Vec<(String, &'static str)> {
     hide(Some(s.seerr.api_key), "[api key]");
     hide(s.auth.account_id, "[account]");
     hide(Some(s.client_id), "[client id]");
+    for url in [s.server.manual_url, Some(s.seerr.url)].into_iter().flatten() {
+        hide(url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).filter(|h| !crate::controls::is_local_host(h)), "[address]");
+    }
+    for d in downloads::list(app) {
+        hide(Some(d.server_name), "[server]");
+    }
     if let Some(session) = app.session() {
         hide(Some(session.server.token().to_string()), "[token]");
+        hide(Some(session.server_name), "[server]");
         for r in &session.servers {
             hide(r.access_token.clone(), "[token]");
             hide(r.public_address.clone(), "[address]");
+            hide(r.name.clone(), "[server]");
+            hide(r.source_title.clone(), "[account]");
+            for c in &r.connections {
+                public_hosts(c).into_iter().for_each(|h| hide(Some(h), "[address]"));
+            }
         }
         if let Some(u) = session.user {
             for v in [u.auth_token, u.uuid, u.email, u.username, u.friendly_name, u.title] {
@@ -216,6 +228,13 @@ fn secrets_of(app: &AppState) -> Vec<(String, &'static str)> {
     hide(directories::BaseDirs::new().map(|d| d.home_dir().display().to_string()), "~");
     out.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
     out
+}
+
+/// Where a connection leads outside the home. plex.direct names are left to `mask`.
+fn public_hosts(c: &patina_plex::models::Connection) -> Vec<String> {
+    let host = c.uri.as_deref().and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_string()));
+    // Both, as an IPv6 address can be written in more than one way.
+    host.into_iter().chain(c.address.clone()).filter(|h| !h.ends_with(".plex.direct") && !crate::controls::is_local_host(h)).collect()
 }
 
 /// Mask `known` values, tokens in URLs and headers, e-mail addresses and public IP addresses.
@@ -294,8 +313,11 @@ pub async fn report(app: &AppState) -> Result<String> {
     let mut settings = app.settings();
     // Not only masked: left out, so a value that looks like nothing can't slip through.
     settings.auth = Default::default();
-    settings.server.manual_token = None;
-    settings.seerr.api_key.clear();
+    settings.server = Default::default();
+    settings.seerr = Default::default();
+    settings.ui.saved_views.clear();
+    settings.ui.home_rows.clear();
+    settings.ui.home_layouts.clear();
     settings.client_id.clear();
     writeln!(out, "\n== Settings ==\n{}", toml::to_string_pretty(&settings)?)?;
     let list = downloads::list(app);
@@ -341,6 +363,20 @@ mod tests {
         assert!(out.contains("192.168.1.5") && out.contains("~/.config") && out.contains("/library"), "{out}");
         // Version numbers and words are not addresses.
         assert_eq!(redact("Patina 0.4.0 on linux, mpv 0.39.0.", &[]), "Patina 0.4.0 on linux, mpv 0.39.0.");
+    }
+
+    #[test]
+    fn server_addresses_of_every_kind_are_hidden() {
+        let hide = |uri: &str, address: &str| {
+            let c = serde_json::from_value(serde_json::json!({ "uri": uri, "address": address })).unwrap();
+            let known: Vec<_> = public_hosts(&c).into_iter().map(|h| (h, "[address]")).collect();
+            redact(&format!("{uri}: No answer"), &known)
+        };
+        assert!(!hide("https://[2001:db8::1234]:32400", "2001:db8::1234").contains("db8"));
+        assert!(!hide("https://[2001:db8:0:0::1234]:32400", "2001:db8:0:0::1234").contains("db8"));
+        assert!(!hide("https://plex.example.com:443", "plex.example.com").contains("example"));
+        assert!(hide("http://192.168.1.5:32400", "192.168.1.5").contains("192.168.1.5"));
+        assert!(hide("http://[fd12::1]:32400", "fd12::1").contains("fd12::1"));
     }
 
     #[test]

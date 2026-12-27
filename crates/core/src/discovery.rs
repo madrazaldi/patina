@@ -378,8 +378,8 @@ fn evening(mut found: Vec<Metadata>, minutes: i64) -> Vec<Metadata> {
 }
 
 /// A random unwatched episode: of `show`, or of any show that is not hidden.
-pub async fn random_episode(app: &AppState, show: Option<&str>) -> Result<Metadata> {
-    let server = app.server()?;
+pub async fn random_episode(app: &AppState, on: Option<&str>, show: Option<&str>) -> Result<Metadata> {
+    let server = crate::servers::server_for(app, on).await?;
     let mut shows: Vec<String> = match show {
         Some(key) => vec![key.to_string()],
         None => {
@@ -394,7 +394,9 @@ pub async fn random_episode(app: &AppState, show: Option<&str>) -> Result<Metada
         // Specials are rarely what "any episode" means.
         list.retain(|m| !m.is_watched() && m.parent_index != Some(0));
         if !list.is_empty() {
-            return Ok(list.swap_remove(fastrand::usize(..list.len())));
+            let mut episode = list.swap_remove(fastrand::usize(..list.len()));
+            crate::servers::tag(app, std::slice::from_mut(&mut episode), on);
+            return Ok(episode);
         }
     }
     Err(anyhow!("There is no unwatched episode."))

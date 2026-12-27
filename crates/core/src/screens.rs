@@ -759,7 +759,7 @@ pub fn item_actions(app: &AppState, item: &Metadata) -> Vec<Action> {
         out.push(open(address("versions", &[("server", server), ("key", key)]), "Versions on all servers…"));
     }
     if item.kind() == "show" {
-        out.push(action(format!("random-episode:{key}"), "Play a random unwatched episode"));
+        out.push(action(format!("random-episode:{server}|{key}"), "Play a random unwatched episode"));
     }
     if matches!(item.kind(), "movie" | "show" | "episode") {
         let hidden = discovery::is_hidden(app, item);
@@ -792,9 +792,7 @@ pub async fn act(app: &AppState, id: &str) -> Result<Outcome> {
             let item = title(app, server.as_deref(), &key).await?;
             let best = recommend::choices(app, &item).await.into_iter().next().ok_or_else(|| anyhow!("No server has a playable copy of this."))?;
             let text = format!("{} ({})", best.title, best.reasons.join(", "));
-            let mut request = best.request();
-            request.start_offset_ms = item.view_offset.max(request.item.view_offset);
-            player::play(app.clone(), request);
+            player::play(app.clone(), best.request_for(&item));
             toast(text)
         }
         "play-copy" | "download-copy" => {
@@ -811,7 +809,8 @@ pub async fn act(app: &AppState, id: &str) -> Result<Outcome> {
             toast(if n == 0 { "Already downloaded".to_string() } else { "Download queued".into() })
         }
         "random-episode" => {
-            let item = discovery::random_episode(app, Some(arg).filter(|a| !a.is_empty())).await?;
+            let (server, show) = split(arg);
+            let item = discovery::random_episode(app, server.as_deref(), Some(show.as_str()).filter(|s| !s.is_empty())).await?;
             let text = item.full_title();
             player::play(app.clone(), PlayRequest { item, resume: false, ..Default::default() });
             toast(text)
@@ -844,7 +843,8 @@ pub async fn act(app: &AppState, id: &str) -> Result<Outcome> {
             changed("")
         }
         "sync-retry" => {
-            let left = offline::retry(app).await?;
+            offline::retry(app).await?;
+            let left = offline::waiting(app);
             changed(if left == 0 { "Everything is synced".to_string() } else { format!("{} still waiting", count(left, "watch is", "watches are")) })
         }
         "sync-discard" => {

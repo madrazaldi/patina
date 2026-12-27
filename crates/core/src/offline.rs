@@ -124,9 +124,10 @@ pub fn record_online(scope: &crate::recovery::Scope, item: &patina_plex::Metadat
         attempts: 0,
         error: None,
     };
+    let downloaded = crate::downloads::is_downloaded(&id);
     storage::update_json::<Vec<Progress>, _>(&path(), |list| {
         // A downloaded copy keeps its resume point after the server has it, wherever it was played.
-        let local = list.iter().any(|p| p.id == id && p.local);
+        let local = downloaded || list.iter().any(|p| p.id == id && p.local);
         list.retain(|p| p.id != id);
         list.push(Progress { local, ..progress });
     })?;
@@ -278,6 +279,7 @@ pub async fn sync(app: &AppState) -> Result<()> {
     let Some(session) = app.session() else {
         return Ok(());
     };
+    anyhow::ensure!(!crate::cache::browsing_offline(app), "The server can't be reached yet.");
     // Wait until local playback ends so partial checkpoints don't race its final watch state.
     if app.now_playing().is_some_and(|n| n.local) {
         return Ok(());
@@ -314,7 +316,8 @@ pub async fn sync(app: &AppState) -> Result<()> {
         } else {
             continue;
         };
-        match replay(&server, &p).await {
+        // An answer kept from earlier can't tell whether another device watched since.
+        match replay(&server.with_cache(None), &p).await {
             Ok(outcome) => storage::update_json::<Vec<Progress>, _>(&path(), |list| {
                 if let Some((position, watched)) = outcome
                     && let Some(local) = list.iter_mut().find(|local| local.id == p.id && local.revision == p.revision)

@@ -429,6 +429,8 @@ public enum Player {
         private func update(_ prop: String, _ value: JSONValue) {
             props[prop] = value
             tell(prop)
+            // Which track is selected is part of the list.
+            if prop == "aid" || prop == "sid" { update("track-list", trackList()) }
         }
 
         private func get(_ prop: String) throws -> JSONValue {
@@ -795,7 +797,7 @@ public enum Player {
                 audioStreamIndex: audio, subtitle: subtitle,
                 externalSubtitles: entry.sidecars.compactMap { s in
                     let file = s.files.flatMap { $0.indices.contains(part) ? $0[part] : nil } ?? s.url
-                    return URL(string: file).map {
+                    return Shim.url(file).map {
                         ExternalSubtitle(
                             url: $0, title: s.title ?? "Subtitles", language: s.language, forced: s.forced ?? false,
                             hearingImpaired: s.hearingImpaired ?? false, format: s.format)
@@ -892,6 +894,7 @@ public enum Player {
             case .loaded(let duration, let tracks, let chapters):
                 guard playing else { return }
                 self.tracks = tracks
+                update("track-list", trackList())
                 if changingPart {
                     // Still the same item to the core: only the picture moved on to its next file.
                     changingPart = false

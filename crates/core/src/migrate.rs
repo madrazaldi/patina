@@ -60,9 +60,10 @@ pub fn upgrade(dir: &Path) -> Result<Option<u32>> {
     std::fs::create_dir_all(&backup)?;
     for file in FILES.iter().filter(|f| dir.join(f).exists()) {
         let copy = backup.join(file);
-        std::fs::copy(dir.join(file), &copy).with_context(|| format!("backing up {file}"))?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        // One from an attempt that failed halfway is the original; what is here now may not be.
+        if !copy.exists() {
+            storage::write(&copy, &std::fs::read(dir.join(file))?).with_context(|| format!("backing up {file}"))?;
+        }
     }
     if from < 2 {
         to_v2(dir)?;

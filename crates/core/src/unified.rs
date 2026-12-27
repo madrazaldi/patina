@@ -344,6 +344,8 @@ struct Merged {
     seen: HashMap<String, usize>,
     /// The libraries' own totals, counting duplicates.
     total: usize,
+    /// Ids of the servers that answered so far.
+    answered: HashSet<String>,
     made: Instant,
 }
 
@@ -353,19 +355,34 @@ impl Merged {
         while self.titles.len() < want {
             let (kind, sort, unwatched) = (self.kind, self.sort, self.unwatched);
             let pages = futures::future::join_all(self.feeds.iter_mut().filter(|f| f.ahead.is_empty() && !f.done).map(|f| async move {
-                let Some(server) = &f.server else { return Ok(0) };
-                let q = LibraryQuery { kind: Some(kind), sort: Some(sort.plex().into()), unwatched, filters: Params::new(), start: f.next, size: FEED_PAGE };
-                let page = tokio::time::timeout(PER_SERVER * 2, server.section_items(&f.section, &q)).await.map_err(|_| anyhow!("{} took too long to answer.", f.target.name))??;
-                let got = page.metadata.len() as u32;
-                let first = f.next == 0;
-                f.next += got;
-                f.done = got == 0 || page.total_size.map_or(got < FEED_PAGE, |t| i64::from(f.next) >= t);
-                f.ahead.extend(page.metadata);
-                Ok::<usize, anyhow::Error>(if first { page.total_size.unwrap_or(i64::from(got)).max(0) as usize } else { 0 })
+                let read = async {
+                    let Some(server) = &f.server else { return Ok(0) };
+                    let q = LibraryQuery { kind: Some(kind), sort: Some(sort.plex().into()), unwatched, filters: Params::new(), start: f.next, size: FEED_PAGE };
+                    let page = tokio::time::timeout(PER_SERVER * 2, server.section_items(&f.section, &q)).await.map_err(|_| anyhow!("{} took too long to answer.", f.target.name))??;
+                    let got = page.metadata.len() as u32;
+                    let first = f.next == 0;
+                    f.next += got;
+                    f.done = got == 0 || page.total_size.map_or(got < FEED_PAGE, |t| i64::from(f.next) >= t);
+                    f.ahead.extend(page.metadata);
+                    Ok::<usize, anyhow::Error>(if first { page.total_size.unwrap_or(i64::from(got)).max(0) as usize } else { 0 })
+                };
+                let result = read.await;
+                // The others go on without a library that can't be read.
+                f.done |= result.is_err();
+                result.map_err(|e| (f.target.id.clone(), e))
             }))
             .await;
             for page in pages {
-                self.total += page?;
+                match page {
+                    Ok(n) => self.total += n,
+                    Err((id, e)) => {
+                        tracing::debug!("a combined library goes on without a server: {e:#}");
+                        self.answered.remove(&id);
+                        if self.answered.is_empty() && self.titles.is_empty() && self.feeds.iter().all(|f| f.ahead.is_empty()) {
+                            return Err(e);
+                        }
+                    }
+                }
             }
             if !self.step() {
                 break;
@@ -425,7 +442,9 @@ pub struct Page {
 /// `size` titles from `start` of every server's movies or shows as one library.
 pub async fn library(app: &AppState, kind: MediaType, sort: Sort, unwatched: bool, start: usize, size: usize) -> Result<Page> {
     let name = if kind == MediaType::Show { "show" } else { "movie" };
-    let key = format!("{name}:{sort:?}:{unwatched}");
+    // Items of the connected server are untagged, so a listing is only good while it is connected.
+    let session = app.session().ok_or_else(|| anyhow!("Not connected to a server."))?;
+    let key = format!("{}:{}:{name}:{sort:?}:{unwatched}", crate::offline::account(&session), session.server_id);
     let cell = app.unified.listings.lock().unwrap().get(&key).cloned();
     let cell = match cell {
         // Starting over after a while reads the servers again.
@@ -437,17 +456,21 @@ pub async fn library(app: &AppState, kind: MediaType, sort: Sort, unwatched: boo
                 Ok(mine.map(|section| Feed { server: Some(s.clone()), target: t.clone(), section, ahead: VecDeque::new(), next: 0, done: false }).collect::<Vec<_>>())
             })
             .await?;
+            let answered = found.iter().map(|(t, _)| t.id.clone()).collect();
             let feeds = found.into_iter().flat_map(|(_, f)| f).collect();
-            let merged = Merged { feeds, kind: kind.id(), sort, unwatched, titles: Vec::new(), seen: HashMap::new(), total: 0, made: Instant::now() };
+            let merged = Merged { feeds, kind: kind.id(), sort, unwatched, titles: Vec::new(), seen: HashMap::new(), total: 0, answered, made: Instant::now() };
             let cell = std::sync::Arc::new(tokio::sync::Mutex::new(merged));
-            app.unified.listings.lock().unwrap().insert(key, cell.clone());
+            app.unified.listings.lock().unwrap().insert(key.clone(), cell.clone());
             cell
         }
     };
     let mut merged = cell.lock().await;
-    merged.fill(start + size).await?;
-    let known: HashSet<&str> = merged.feeds.iter().map(|f| f.target.id.as_str()).collect();
-    let missing = members(app).into_iter().filter(|t| !known.contains(t.id.as_str())).map(|t| t.name).collect();
+    if let Err(e) = merged.fill(start + size).await {
+        // Ask again next time.
+        app.unified.listings.lock().unwrap().remove(&key);
+        return Err(e);
+    }
+    let missing = members(app).into_iter().filter(|t| !merged.answered.contains(&t.id)).map(|t| t.name).collect();
     let finished = merged.feeds.iter().all(|f| f.done && f.ahead.is_empty());
     Ok(Page {
         titles: merged.titles.iter().skip(start).take(size).cloned().collect(),
@@ -596,6 +619,7 @@ mod tests {
             titles: vec![],
             seen: HashMap::new(),
             total: 5,
+            answered: HashSet::new(),
             made: Instant::now(),
         };
         assert!(m.step(), "the second library has more to read");
@@ -605,5 +629,31 @@ mod tests {
         assert!(!m.step());
         assert_eq!(m.titles.last().unwrap().item.title(), "Dune");
         assert_eq!(m.total, 4);
+    }
+
+    #[tokio::test]
+    async fn a_library_that_cannot_be_read_does_not_take_the_others_along() {
+        let gone = PlexServer::new(patina_plex::ClientInfo::new("t", "Patina", "t"), "http://127.0.0.1:1", "t").unwrap();
+        let feed = |t: Target, server, ahead: Vec<Metadata>| Feed { server, target: t, section: "1".into(), done: !ahead.is_empty(), ahead: ahead.into(), next: 0 };
+        let merged = |feeds: Vec<Feed>| Merged {
+            answered: feeds.iter().map(|f| f.target.id.clone()).collect(),
+            feeds,
+            kind: 1,
+            sort: Sort::Title,
+            unwatched: false,
+            titles: vec![],
+            seen: HashMap::new(),
+            total: 0,
+            made: Instant::now(),
+        };
+        let mut m = merged(vec![feed(target("a", true), None, vec![item("1", "Alien", json!({}))]), feed(target("b", false), Some(gone.clone()), vec![])]);
+        m.fill(10).await.unwrap();
+        assert_eq!(m.titles.len(), 1);
+        assert_eq!(m.answered, HashSet::from(["a".to_string()]));
+        // Nor another library of the same server.
+        let mut m = merged(vec![feed(target("a", true), None, vec![item("1", "Alien", json!({}))]), feed(target("a", true), Some(gone.clone()), vec![])]);
+        m.fill(10).await.unwrap();
+        assert_eq!(m.titles.len(), 1);
+        assert!(merged(vec![feed(target("b", false), Some(gone), vec![])]).fill(10).await.is_err(), "nothing answered at all");
     }
 }

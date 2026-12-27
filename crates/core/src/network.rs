@@ -1,8 +1,8 @@
 //! What is known about the network: how this machine is connected (for "Wi-Fi only"
 //! downloads) and how fast each server has turned out to be (for choosing a copy).
 //!
-//! Speeds are learned from real transfers: downloads, playback that had to stop and wait, and
-//! a short test ([`measure`]) when nothing is known yet. They are kept per server and kind of
+//! Speeds are learned from real transfers: downloads, and playback that had to stop and wait.
+//! They are kept per server and kind of
 //! connection in `network.json` in the data directory, so a server reached over the internet
 //! doesn't inherit the speed it has at home.
 
@@ -10,9 +10,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use futures::StreamExt;
-use patina_plex::{Metadata, PlexServer};
 use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
@@ -252,32 +249,6 @@ pub fn speed(server: &str, connection: &str) -> Option<Speed> {
 
 pub fn speeds() -> Vec<Speed> {
     storage::read_json(&path()).unwrap_or_default()
-}
-
-/// Read a few seconds of a file to see how fast a server is. Stops at 24 MB or `limit`.
-pub async fn measure(server: &PlexServer, id: &str, connection: &str, item: &Metadata, limit: Duration) -> Result<Option<Speed>> {
-    let Some(key) = item.media.first().and_then(|m| m.parts.first()).and_then(|p| p.key.clone()) else { return Ok(None) };
-    let resp = server.download_range(&key, 0, None).await?;
-    let mut stream = resp.bytes_stream();
-    let (mut bytes, began) = (0u64, Instant::now());
-    // The first bytes come at the pace of the server's disk and TCP's slow start.
-    let mut counted = None;
-    while bytes < 24 * 1024 * 1024 {
-        let left = limit.saturating_sub(began.elapsed());
-        match tokio::time::timeout(left, stream.next()).await {
-            Ok(Some(chunk)) => {
-                bytes += chunk?.len() as u64;
-                if counted.is_none() && bytes >= 256 * 1024 {
-                    counted = Some((Instant::now(), bytes));
-                }
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    if let Some((from, skipped)) = counted {
-        record(id, connection, bytes - skipped, from.elapsed());
-    }
-    Ok(speed(id, connection))
 }
 
 #[cfg(test)]

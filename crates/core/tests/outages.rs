@@ -59,10 +59,20 @@ async fn download_worker() {
     assert_eq!(get("108").unwrap().media_id, Some(1082));
     // Asking for a version by hand replaces the other one.
     let options = downloads::Options { media_index: Some(0), ..Default::default() };
-    assert_eq!(downloads::enqueue_with(&app, None, "108", options.clone()).await.unwrap(), 1);
+    let replaced = get("108").unwrap().id;
+    assert_eq!(downloads::enqueue_ids(&app, None, "108", options.clone()).await.unwrap(), [replaced]);
     done("108").await;
     assert_eq!(get("108").unwrap().media_id, Some(1081));
     assert_eq!(downloads::enqueue_with(&app, None, "108", options).await.unwrap(), 0, "already there");
+    // One that doesn't exist takes nothing away.
+    let wrong = downloads::Options { media_index: Some(99), ..Default::default() };
+    assert!(downloads::enqueue_with(&app, None, "108", wrong).await.is_err());
+    let kept = get("108").unwrap();
+    assert!(kept.on_disk());
+    // Streamed for the first time since: the downloaded file goes on from there too.
+    let receipt = offline::record_online(&Scope::of(&app.session().unwrap()), &kept.item, 61_000, 180_000, false).unwrap().unwrap();
+    offline::delivered(&receipt).unwrap();
+    assert_eq!(offline::position(&kept), 61_000);
 
     // A film in two files: both arrive, with the subtitles that go with each.
     downloads::enqueue(&app, "109").await.unwrap();
@@ -146,7 +156,6 @@ async fn budget_worker() {
     smart::set_policy(&app, "950", 1, false).await.unwrap();
     let _ = smart::reconcile(&app).await.unwrap();
     until("the oversized download to be dropped", Duration::from_secs(10), || {
-        smart::reconcile_pending(&app);
         downloads::list(&app).is_empty() && smart::known_sizes() > 0
     })
     .await;
@@ -156,6 +165,54 @@ async fn budget_worker() {
     smart::set_budget(&app, Some(5_000_000)).unwrap();
     smart::reconcile(&app).await.unwrap();
     until("the download to fit", Duration::from_secs(15), || downloads::list(&app).iter().any(|d| d.state == State::Done)).await;
+}
+
+
+/// Opened from the cache, there is a session but no server: nothing is sent or given up on.
+#[test]
+fn browsing_offline_leaves_the_queues_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    media(temp.path(), Some(1000), 0);
+    let mock = Mock::start(temp.path(), "mock", &[]);
+    let url = mock.url.clone();
+    worker(temp.path(), "browse_worker", &[("PATINA_TEST_SERVER", &url), ("PATINA_TEST_STEP", "online")]);
+    drop(mock);
+    worker(temp.path(), "browse_worker", &[("PATINA_TEST_SERVER", &url), ("PATINA_TEST_STEP", "offline")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browse_worker() {
+    if dir().is_none() {
+        return;
+    }
+    let (app, _) = app();
+    if std::env::var("PATINA_TEST_STEP").unwrap() == "online" {
+        patina_core::session::sign_in_manual(&app, &url(), "alice").await.unwrap();
+        // Held back, so it is still to do when the server is gone.
+        app.update_settings(|s| {
+            use chrono::Timelike;
+            s.downloads.scheduled = true;
+            s.downloads.from_hour = (chrono::Local::now().hour() + 2) % 24;
+            s.downloads.to_hour = (s.downloads.from_hour + 1) % 24;
+        });
+        downloads::enqueue(&app, "102").await.unwrap();
+        return;
+    }
+    // As after a plex.tv sign-in: that token is not the server's.
+    app.update_settings(|s| {
+        s.downloads.scheduled = false;
+        s.server = Default::default();
+        s.auth.token = Some("account-token".into());
+    });
+    let account = app.settings().auth.account_id.unwrap();
+    patina_core::cache::browse(&app).await.unwrap();
+    let session = app.session().unwrap();
+    assert_eq!(session.server.token(), "");
+    assert_eq!(offline::account(&session), account);
+    assert!(offline::retry(&app).await.is_err());
+    downloads::resume(&app);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(downloads::list(&app)[0].state, State::Queued);
 }
 
 // Watch progress ----------------------------------------------------------------------

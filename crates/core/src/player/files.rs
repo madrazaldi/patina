@@ -42,7 +42,8 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
         ];
         if crate::platform::embedded() {
             let audio_only = queue_kind(&download.item) == "audio";
-            opts.push((ENGINE_HINT, engine_hint(None, &download.item, 0, audio_only, false, false, if files.len() > 1 { &files } else { &[] })));
+            let hint = engine_hint(None, &download.item, 0, audio_only, false, false, if files.len() > 1 { &files } else { &[] });
+            opts.push((ENGINE_HINT, with_sidecars(&hint, download)));
         }
         mpv.loadfile(&path, "append", &opts).await?;
     }
@@ -174,11 +175,30 @@ async fn add_sidecars(mpv: &Mpv, d: &crate::downloads::Download) {
         if files.len() == 1 && present.contains(&url) && !selected {
             continue;
         }
-        let flag = if selected { "cached" } else { "auto" };
+        // `cached` is mpv's: select it, and don't add it twice.
+        let flag = match (selected, crate::platform::embedded()) {
+            (true, true) => "select",
+            (true, false) => "cached",
+            _ => "auto",
+        };
         if let Err(e) = mpv.sub_add(&url, flag, &label, &language).await {
             tracing::debug!("could not add downloaded subtitles: {e}");
         }
     }
+}
+
+/// `hint` with the bundled subtitle files, which an embedded engine has to know from the start.
+fn with_sidecars(hint: &str, d: &crate::downloads::Download) -> String {
+    let mut hint: Value = serde_json::from_str(hint).unwrap_or_default();
+    hint["externalSubtitles"] = sidecar_tracks(d)
+        .into_iter()
+        .map(|(label, language, _, files)| {
+            let files: Vec<String> = files.into_iter().map(|(f, _)| f).collect();
+            let format = std::path::Path::new(&files[0]).extension().map(|e| e.to_string_lossy().into_owned());
+            json!({ "url": files[0], "title": label, "language": language, "format": format, "files": files })
+        })
+        .collect();
+    hint.to_string()
 }
 
 type SidecarTrack = (String, String, bool, Vec<(String, i64)>);
@@ -230,5 +250,8 @@ mod tests {
         assert_eq!(tracks[0].3, [("1.en.srt".to_string(), 6000), ("2.en.srt".to_string(), 5000)]);
         assert!(tracks[0].2);
         assert_eq!(tracks[1].3.len(), 1, "French has no second file; the first still serves");
+        let hint: Value = serde_json::from_str(&with_sidecars("{}", &d)).unwrap();
+        assert_eq!(hint["externalSubtitles"][0]["url"], "1.en.srt");
+        assert_eq!(hint["externalSubtitles"][0]["files"], json!(["1.en.srt", "2.en.srt"]));
     }
 }

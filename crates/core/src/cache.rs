@@ -174,7 +174,14 @@ pub fn browsing_offline(app: &AppState) -> bool {
 pub async fn browse(app: &AppState) -> Result<()> {
     let last = last(app).filter(|_| available(app)).ok_or_else(|| anyhow!("Nothing was kept for browsing offline yet."))?;
     let settings = app.settings();
-    let token = settings.auth.token.clone().or(settings.server.manual_token.clone()).unwrap_or_default();
+    let manual = settings.server.manual_url.as_ref().and(settings.server.manual_token.clone());
+    let mut user = last.user;
+    if manual.is_none() {
+        // Without the token, only the account's id says whose progress and downloads these are.
+        user.get_or_insert_default().uuid.get_or_insert(last.account.clone());
+    }
+    // The account's plex.tv token is not this server's (it may be a friend's): send none.
+    let token = manual.unwrap_or_default();
     let server = PlexServer::new(app.client_info(), &last.base_url, &token)?.with_machine_identifier(Some(last.server_id.clone()));
     let server = attach(server, &last.account, &last.server_id, true);
     let sections = server.sections().await.map_err(|_| anyhow!("Nothing was kept for browsing offline yet."))?;
@@ -182,11 +189,11 @@ pub async fn browse(app: &AppState) -> Result<()> {
     app.set_connected(false);
     app.set_session(
         Some(Session {
-            tv: settings.auth.token.is_some().then(|| PlexTv::new(app.client_info(), Some(token)).ok()).flatten(),
+            tv: settings.auth.token.and_then(|token| PlexTv::new(app.client_info(), Some(token)).ok()),
             server,
             server_name: last.server_name,
             server_id: last.server_id,
-            user: last.user,
+            user,
             owned: last.owned,
             servers: last.servers,
         }),

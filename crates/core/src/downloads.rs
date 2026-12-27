@@ -231,6 +231,11 @@ fn relocate_all(list: &mut [Download]) {
     }
 }
 
+/// Whether `id` is a finished download.
+pub(crate) fn is_downloaded(id: &str) -> bool {
+    storage::read_json::<Vec<Download>>(&manifest()).is_ok_and(|list| list.iter().any(|d| d.id == id && d.state == State::Done))
+}
+
 pub fn list(app: &AppState) -> Vec<Download> {
     let mut list: Vec<Download> = storage::read_json(&manifest()).unwrap_or_else(|e| {
         tracing::error!("downloads: {e:#}");
@@ -274,12 +279,22 @@ pub async fn enqueue(app: &AppState, rating_key: &str) -> Result<usize> {
 /// Queue an item (every playable item of a container) from `server` (`None` is the connected
 /// one). Asking for a version or quality replaces a download of another one.
 pub async fn enqueue_with(app: &AppState, server: Option<&str>, rating_key: &str, options: Options) -> Result<usize> {
+    Ok(enqueue_ids(app, server, rating_key, options).await?.len())
+}
+
+/// `enqueue_with`, returning the ids of the downloads it queued.
+pub async fn enqueue_ids(app: &AppState, server: Option<&str>, rating_key: &str, options: Options) -> Result<Vec<String>> {
     let session = app.session().ok_or_else(|| anyhow!("Not connected."))?;
     let source = Source::of(app, &session, server).await?;
     let item = source.server.metadata(rating_key, MetadataOptions::default()).await?.ok_or_else(|| anyhow!("Item not found."))?;
-    let items = if item.is_playable() { vec![item] } else { source.server.all_leaves(rating_key).await?.metadata };
+    let mut items = if item.is_playable() { vec![item] } else { source.server.all_leaves(rating_key).await?.metadata };
+    // What can't be downloaded now must not cost the copy already here.
+    items.retain(|m| m.is_playable() && !m.media.is_empty());
     if let Some(q) = &options.quality {
         ensure!(config::quality(q).is_some(), "Unknown quality: {q}");
+    }
+    if let Some(i) = options.media_index {
+        ensure!(items.iter().all(|m| i < m.media.len()), "There is no version {i} to download.");
     }
     if options.is_explicit() {
         replace_others(app, &source, &items, &options)?;
@@ -369,14 +384,14 @@ pub(crate) fn expected_size(item: &Metadata, media_index: usize, quality: Option
 /// already downloaded are skipped. `policy` marks them as managed by a smart
 /// download policy.
 pub(crate) fn add(app: &AppState, session: &Session, items: Vec<Metadata>, policy: Option<&str>) -> Result<usize> {
-    add_from(app, &Source::current(session), items, policy, &Options::default())
+    Ok(add_from(app, &Source::current(session), items, policy, &Options::default())?.len())
 }
 
-fn add_from(app: &AppState, source: &Source, items: Vec<Metadata>, policy: Option<&str>, options: &Options) -> Result<usize> {
+fn add_from(app: &AppState, source: &Source, items: Vec<Metadata>, policy: Option<&str>, options: &Options) -> Result<Vec<String>> {
     let settings = app.settings().downloads;
     let scope = source.scope();
     let added = update(|list| {
-        let mut added = 0;
+        let mut added = Vec::new();
         for item in items.into_iter().filter(|m| m.is_playable() && !m.media.is_empty()) {
             let id = id_for(&source.id, &source.account, item.rating_key());
             if list.iter().any(|d| d.id == id) {
@@ -384,6 +399,7 @@ fn add_from(app: &AppState, source: &Source, items: Vec<Metadata>, policy: Optio
             }
             let media_index = crate::prefs::media_index(Some(&scope), &item, options.media_index);
             let quality = converted(&item, options, &settings);
+            added.push(id.clone());
             list.push(Download {
                 id,
                 server_id: source.id.clone(),
@@ -408,7 +424,6 @@ fn add_from(app: &AppState, source: &Source, items: Vec<Metadata>, policy: Optio
                 bundle: options.subtitles.clone(),
                 force: options.now,
             });
-            added += 1;
         }
         added
     })?;
@@ -589,6 +604,10 @@ async fn worker(app: &AppState) -> Result<()> {
     // Servers that can't be reached now; their downloads wait for the next round.
     let mut unreachable: Vec<String> = Vec::new();
     loop {
+        // Browsing from the cache has a session but no server: everything stays queued.
+        if crate::cache::browsing_offline(app) {
+            break;
+        }
         let Some(session) = app.session() else { break };
         let account = crate::offline::account(&session);
         let reachable = |id: &str| id == session.server_id || session.servers.iter().any(|r| r.id() == id);
@@ -794,7 +813,8 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<Outcome>
     let (media_id, parts) = (media.id, d.parts.clone());
     let size = parts.iter().map(|p| p.size).sum::<i64>();
     update(|list| {
-        if let Some(d) = list.iter_mut().find(|d| d.id == id) {
+        // Queued again means it was replaced by another version meanwhile.
+        if let Some(d) = list.iter_mut().find(|d| d.id == id && d.state == State::Downloading) {
             d.item = item.clone();
             d.file = parts.first().map(|p| p.file.clone());
             d.poster = poster;
@@ -974,6 +994,11 @@ impl Limiter {
         }
     }
 
+    /// At most a second's worth of bytes, so each wait stays short.
+    fn step(&self) -> usize {
+        if self.kbs == 0 { usize::MAX } else { self.kbs as usize * 1000 }
+    }
+
     /// How long to wait after `bytes` more at `now`.
     fn wait(&mut self, bytes: u64, now: Instant) -> Duration {
         if self.kbs == 0 {
@@ -1058,11 +1083,13 @@ impl<'a> Transfer<'a> {
 
     /// Write one chunk and account for it.
     async fn write(&mut self, file: &mut tokio::fs::File, chunk: &[u8]) -> Result<()> {
-        file.write_all(chunk).await.context("writing the file")?;
-        self.received += chunk.len() as u64;
-        let wait = self.limit.wait(chunk.len() as u64, Instant::now());
-        if !wait.is_zero() {
-            tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
+        for piece in chunk.chunks(self.limit.step()) {
+            file.write_all(piece).await.context("writing the file")?;
+            self.received += piece.len() as u64;
+            let wait = self.limit.wait(piece.len() as u64, Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
         }
         if self.last_shown.elapsed() >= Duration::from_millis(500) {
             self.last_shown = Instant::now();
@@ -1165,8 +1192,8 @@ impl<'a> Transfer<'a> {
             };
             let Some(chunk) = chunk else { break };
             let chunk = chunk.context("downloading")?;
-            last_chunk = Instant::now();
             self.write(&mut file, &chunk).await?;
+            last_chunk = Instant::now();
         }
         ensure!(total.is_none_or(|n| n == self.received), "Download ended before the complete file arrived.");
         if self.limit.kbs == 0 {
@@ -1230,16 +1257,18 @@ impl<'a> Transfer<'a> {
             if let Some(outcome) = self.interrupted().await {
                 return Ok(outcome);
             }
-            if last_ping.elapsed() >= Duration::from_secs(20) {
-                last_ping = Instant::now();
-                let _ = server.ping_transcode(&opts.session).await;
-            }
+            keep_alive(server, &opts.session, &mut last_ping).await;
             match stream.next(server).await? {
                 patina_plex::Segment::Data(bytes) => {
-                    idle = Instant::now();
-                    for chunk in bytes.chunks(256 * 1024) {
+                    // Under a bandwidth limit one segment can take minutes.
+                    for chunk in bytes.chunks(self.limit.step().min(256 * 1024)) {
                         self.write(file, chunk).await?;
+                        if let Some(outcome) = self.interrupted().await {
+                            return Ok(outcome);
+                        }
+                        keep_alive(server, &opts.session, &mut last_ping).await;
                     }
+                    idle = Instant::now();
                     if let Some(over) = self.over_budget(self.received) {
                         return Ok(over);
                     }
@@ -1251,6 +1280,14 @@ impl<'a> Transfer<'a> {
                 patina_plex::Segment::End => return Ok(Outcome::Done),
             }
         }
+    }
+}
+
+/// Tell the server now and then that a conversion is still wanted.
+async fn keep_alive(server: &PlexServer, session: &str, last_ping: &mut Instant) {
+    if last_ping.elapsed() >= Duration::from_secs(20) {
+        *last_ping = Instant::now();
+        let _ = server.ping_transcode(session).await;
     }
 }
 

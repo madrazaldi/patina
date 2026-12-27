@@ -68,7 +68,9 @@ pub struct Segments {
 impl PlexServer {
     /// Start converting `path` (`/library/metadata/<id>`) and read the result segment by segment.
     pub async fn transcode_segments(&self, path: &str, o: &TranscodeOptions) -> Result<Segments> {
-        let start = self.transcode_url(path, o)?;
+        // The token goes in a header: errors quote the address.
+        let mut start = self.url("/video/:/transcode/universal/start.m3u8")?;
+        start.query_pairs_mut().extend_pairs(&self.transcode_params(path, o).0);
         let first = Playlist::parse(&self.hls(&start).await?);
         let mut out = Segments { playlist: start.clone(), pending: VecDeque::new(), upto: 0, ended: false, init_sent: false };
         match first.variants.first() {

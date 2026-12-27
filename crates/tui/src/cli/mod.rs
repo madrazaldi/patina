@@ -443,7 +443,7 @@ pub async fn run(command: Command) -> Result<()> {
             if recommended {
                 let best = recommend::choices(&core, &item).await.into_iter().next().ok_or_else(|| anyhow!("no server has a playable copy"))?;
                 println!("{}: {}", best.title, best.reasons.join(", "));
-                let mut request = best.request();
+                let mut request = best.request_for(&item);
                 if from_start {
                     (request.resume, request.start_offset_ms) = (false, None);
                 }
@@ -487,16 +487,18 @@ pub async fn run(command: Command) -> Result<()> {
         Command::Show { screen: Some(id), out } => show(&screens::load(&core, &id).await?, out)?,
         Command::Downloads { action: Some(DownloadsAction::Add { rating_key, quality, version }), .. } => {
             let options = downloads::Options { media_index: version, quality, now: true, ..Default::default() };
-            let n = downloads::enqueue_with(&core, None, &rating_key, options).await?;
-            println!("  {n} queued");
-            wait_for_downloads(&core).await;
-            let failed = downloads::list(&core).iter().filter(|d| d.state == downloads::State::Failed).count();
+            let ids = downloads::enqueue_ids(&core, None, &rating_key, options).await?;
+            println!("  {} queued", ids.len());
+            let mine = |d: &downloads::Download| ids.contains(&d.id);
+            wait_for_downloads(&core, mine).await;
+            let failed = downloads::list(&core).iter().filter(|d| mine(d) && d.state == downloads::State::Failed).count();
             if failed > 0 {
                 bail!("{failed} download(s) failed; see `patina-tui downloads`");
             }
         }
         Command::Downloads { action: Some(DownloadsAction::Sync { .. }), .. } => {
-            let left = patina_core::offline::retry(&core).await?;
+            patina_core::offline::retry(&core).await?;
+            let left = patina_core::offline::waiting(&core);
             println!("{}", if left == 0 { "✓ everything is synced".to_string() } else { format!("  {left} still waiting") });
         }
         Command::Downloads { action: Some(DownloadsAction::Policy { action, out }), .. } => policy(&core, action, out).await?,
@@ -648,7 +650,7 @@ async fn policy(core: &AppState, action: Option<PolicyAction>, out: Output) -> R
         Some(PolicyAction::Run { wait }) => {
             report(&smart::reconcile(core).await?, out)?;
             if wait {
-                wait_for_downloads(core).await;
+                wait_for_downloads(core, |_| true).await;
             }
         }
     }
@@ -669,10 +671,10 @@ fn report(r: &smart::Report, out: Output) -> Result<()> {
 }
 
 /// Stay while downloads are queued or running.
-async fn wait_for_downloads(core: &patina_core::state::AppState) {
+async fn wait_for_downloads(core: &patina_core::state::AppState, which: impl Fn(&downloads::Download) -> bool) {
     let mut last = String::new();
     loop {
-        let busy = downloads::list(core).iter().filter(|d| matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
+        let busy = downloads::list(core).iter().filter(|d| which(d) && matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
         if busy == 0 {
             return;
         }

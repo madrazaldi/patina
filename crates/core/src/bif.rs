@@ -48,11 +48,11 @@ impl Bif {
     }
 }
 
-/// This module's share of [`AppState`]: the pictures of the file seeked in last, by part id.
+/// This module's share of [`AppState`]: the pictures of the file seeked in last, by server address and part id.
 /// `None` when the server has none for it.
 #[derive(Default)]
 pub(crate) struct Service {
-    last: Mutex<Option<(i64, Option<Arc<Bif>>)>>,
+    last: Mutex<Option<(String, Option<Arc<Bif>>)>>,
 }
 
 /// The preview pictures of what is playing, fetched once; `None` when the server made none.
@@ -62,10 +62,11 @@ pub async fn current(app: &AppState) -> Option<Arc<Bif>> {
     // Pictures cover one file; a film in several parts would need them joined.
     let part = media.parts.first().filter(|_| media.parts.len() == 1)?;
     let id = part.id?;
-    if let Some((_, found)) = app.bif.last.lock().unwrap().as_ref().filter(|(k, _)| *k == id) {
+    let server = crate::servers::server_of(app, &np.item).await.ok()?;
+    let key = format!("{}#{id}", server.base_url());
+    if let Some((_, found)) = app.bif.last.lock().unwrap().as_ref().filter(|(k, _)| *k == key) {
         return found.clone();
     }
-    let server = crate::servers::server_of(app, &np.item).await.ok()?;
     let found = match server.bytes(&format!("/library/parts/{id}/indexes/sd"), &Params::new()).await {
         Ok((bytes, _)) => Bif::parse(bytes).map(Arc::new).map_err(|e| tracing::debug!("preview pictures: {e:#}")).ok(),
         Err(e) => {
@@ -73,7 +74,7 @@ pub async fn current(app: &AppState) -> Option<Arc<Bif>> {
             None
         }
     };
-    *app.bif.last.lock().unwrap() = Some((id, found.clone()));
+    *app.bif.last.lock().unwrap() = Some((key, found.clone()));
     found
 }
 

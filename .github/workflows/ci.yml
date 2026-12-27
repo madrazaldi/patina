@@ -65,7 +65,7 @@ jobs:
 
       - name: mpv playback tests
         if: runner.os == 'Linux'
-        run: tools/annotate.sh cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
+        run: tools/annotate.sh cargo test -p patina-core --test reliability --test outages --locked -- --ignored --test-threads=1 mpv_
 
       - name: Big libraries
         if: runner.os == 'Linux'

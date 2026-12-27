@@ -578,6 +578,7 @@ impl Settings {
 
     pub fn save(&self) -> anyhow::Result<()> {
         *SETTINGS_CACHE.lock().unwrap() = None;
+        let leaving_store = !json_settings() && self.app.credentials == "file" && Self::saved_outside();
         let mut file = self.clone();
         // Secrets go to the credential store and stay out of the file.
         if crate::secrets::outside(&self.app.credentials) {
@@ -602,7 +603,22 @@ impl Settings {
             }
         }
         let text = if json_settings() { serde_json::to_string_pretty(&file)? } else { toml::to_string_pretty(&file)? };
-        crate::storage::write(&config_file(), text.as_bytes())
+        crate::storage::write(&config_file(), text.as_bytes())?;
+        if leaving_store {
+            // A copy left behind would sign a later account-less session back in.
+            for key in SECRETS {
+                if let Err(e) = crate::secrets::set(key, None) {
+                    tracing::warn!("could not remove {key} from the credential store: {e:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the settings on disk still keep their secrets in the credential store.
+    fn saved_outside() -> bool {
+        let saved = std::fs::read_to_string(config_file()).ok().and_then(|t| t.parse::<toml::Table>().ok());
+        saved.is_some_and(|t| t.get("app").and_then(|a| a.get("credentials")).and_then(|v| v.as_str()) != Some("file")) && crate::secrets::outside("auto")
     }
 
     fn store_secret(key: &str, value: Option<&str>) -> anyhow::Result<()> {

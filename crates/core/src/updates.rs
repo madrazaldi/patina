@@ -74,7 +74,7 @@ pub async fn check(app: &AppState, now: bool) -> Result<Option<Update>> {
             s.skipped.clear();
         }
     })?;
-    Ok(latest.filter(|u| newer(&u.version, config::VERSION)))
+    Ok(latest.filter(|u| newer(&u.version, config::VERSION) && (now || u.version != saved.skipped)))
 }
 
 /// Don't mention this version again.

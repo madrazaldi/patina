@@ -462,8 +462,9 @@ pub struct Fit {
     pub subtitles_missing: bool,
 }
 
-pub fn fit(scope: Option<&Scope>, item: &Metadata, index: usize) -> Fit {
-    let rules = scope.map(|s| effective(&load(), s, show_of(item)).resolve());
+/// `ruled` is the item as the server of `scope` knows it: a show's rules go by its key there.
+pub fn fit(scope: Option<&Scope>, ruled: &Metadata, item: &Metadata, index: usize) -> Fit {
+    let rules = scope.map(|s| effective(&load(), s, show_of(ruled)).resolve());
     let (Some(rules), Some(media)) = (rules, item.media.get(index)) else { return Fit::default() };
     let distance = if rules.has_version_rules() { version_distance(&rules, media) } else { 0 };
     let mut fit = Fit { distance, quality_asked: rules.has_version_rules() && distance == 0, ..Default::default() };

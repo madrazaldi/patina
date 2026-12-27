@@ -51,3 +51,13 @@ fn accepts_single_object_where_a_list_is_expected() {
     assert_eq!(m.on_deck_item().map(|e| e.rating_key()), Some("2610"));
     assert_eq!(m.related.as_ref().map(|r| r.hub.len()), Some(1));
 }
+
+#[tokio::test]
+async fn the_account_token_never_goes_to_a_friends_server() {
+    let tv = patina_plex::PlexTv::new(patina_plex::ClientInfo::new("t", "Patina", "t"), Some("account".into())).unwrap();
+    let server = |owned: bool| -> patina_plex::Resource {
+        serde_json::from_value(serde_json::json!({ "name": "S", "owned": owned, "connections": [{ "uri": "http://127.0.0.1:1" }] })).unwrap()
+    };
+    assert!(matches!(patina_plex::connect_resource(&tv, &server(false)).await, Err(patina_plex::Error::Unauthorized)));
+    assert!(matches!(patina_plex::connect_resource(&tv, &server(true)).await, Err(patina_plex::Error::NoConnection(_))), "tried with it");
+}

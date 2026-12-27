@@ -69,6 +69,18 @@ async fn upgrade_worker() {
 }
 
 #[test]
+fn trying_again_keeps_the_first_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = fixture(temp.path());
+    let original = std::fs::read(dir.join("downloads.json")).unwrap();
+    std::fs::write(dir.join("offline-progress.json"), "not json").unwrap();
+    assert!(migrate::upgrade(&dir).is_err());
+    assert!(migrate::upgrade(&dir).is_err());
+    assert_ne!(std::fs::read(dir.join("downloads.json")).unwrap(), original, "the first attempt got this far");
+    assert_eq!(std::fs::read(dir.join("backup-v1/downloads.json")).unwrap(), original);
+}
+
+#[test]
 fn a_new_or_newer_folder_is_left_alone() {
     let temp = tempfile::tempdir().unwrap();
     assert_eq!(migrate::upgrade(temp.path()).unwrap(), None);

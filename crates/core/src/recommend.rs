@@ -50,6 +50,16 @@ impl Choice {
         PlayRequest { item: self.item.clone(), media_index: Some(self.media_index), quality: Some(self.quality.clone().unwrap_or_else(|| "original".into())), ..Default::default() }
     }
 
+    /// [`Self::request`] for someone who asked for `asked`, going on where they were.
+    pub fn request_for(&self, asked: &Metadata) -> PlayRequest {
+        let mut request = self.request();
+        // The same server knows the position, and a local checkpoint may know better.
+        if self.item.server_id() != asked.server_id() {
+            request.start_offset_ms = asked.view_offset.max(self.item.view_offset);
+        }
+        request
+    }
+
     pub(crate) fn advice(&self) -> controls::Advice {
         controls::Advice { title: self.title.clone(), detail: self.reasons.join(" · ") }
     }
@@ -211,11 +221,11 @@ async fn on_server(app: &AppState, target: &Target, order: usize, item: &Metadat
 /// The profile's rules live per server; a copy on another server is judged by the rules of the
 /// server the title was opened on, unless its own server has some.
 fn fit_of(app: &AppState, scope: &Scope, asked: &Metadata, item: &Metadata, index: usize) -> Fit {
-    let own = prefs::fit(Some(scope), item, index);
+    let own = prefs::fit(Some(scope), item, item, index);
     if own != Fit::default() {
         return own;
     }
-    prefs::fit(prefs::scope_for(app, asked).as_ref(), item, index)
+    prefs::fit(prefs::scope_for(app, asked).as_ref(), asked, item, index)
 }
 
 /// Every copy of a movie or episode on the account's servers, best first.
@@ -250,16 +260,17 @@ pub async fn apply(app: &AppState, req: PlayRequest) -> PlayRequest {
         return req;
     }
     let Some(best) = choices(app, &req.item).await.into_iter().next() else { return req };
-    let mut chosen = PlayRequest { resume: req.resume, start_offset_ms: req.start_offset_ms, ..best.request() };
-    if best.quality.is_none() {
+    let mut chosen = best.request_for(&req.item);
+    chosen.resume = req.resume;
+    if req.start_offset_ms.is_some() || !req.resume {
+        chosen.start_offset_ms = req.start_offset_ms;
+    }
+    let converted = best.quality.as_deref().and_then(crate::config::quality).and_then(|q| q.kbps);
+    if converted.is_none_or(|kbps| app.settings().player.quality().kbps.is_some_and(|cap| cap < kbps)) {
         // The settings' quality still caps what plays by default.
         chosen.quality = None;
     }
-    if chosen.start_offset_ms.is_none() && req.resume && chosen.item.server_id() != req.item.server_id() {
-        // The other server may not know how far this was watched.
-        chosen.start_offset_ms = req.item.view_offset.max(chosen.item.view_offset);
-    }
-    tracing::info!("playing the recommended copy: {} ({})", best.title, best.reasons.join(", "));
+    tracing::info!("playing the recommended copy: {}", best.reasons.join(", "));
     chosen
 }
 
