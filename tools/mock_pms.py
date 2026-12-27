@@ -39,7 +39,9 @@ SERVERS = []
 @lru_cache(maxsize=None)
 def media_size(name):
     """Size of a file in the media folder; listings ask for it once per item, so stat it once."""
-    return os.path.getsize(os.path.join(MEDIA, name))
+    path = os.path.join(MEDIA, name)
+    # Browsing works without --media; only playing needs the files.
+    return os.path.getsize(path) if os.path.exists(path) else 4096
 MEDIA = "."
 EVENTS = []
 DOWNLOAD_DELAY = 0

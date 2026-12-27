@@ -1404,9 +1404,9 @@ mod tests {
     #[test]
     fn part_files_are_numbered_only_when_there_are_several() {
         let item = movie(serde_json::json!([]));
-        let name = |part| target(Path::new("/d"), &item, part, "mkv").display().to_string();
-        assert_eq!(name(Some((1, 1))), "/d/Film [1].mkv");
-        assert_eq!(name(Some((2, 2))), "/d/Film [1] - part2.mkv");
+        let file = |part| target(Path::new("/d"), &item, part, "mkv");
+        assert_eq!(file(Some((1, 1))), Path::new("/d/Film [1].mkv"));
+        assert_eq!(file(Some((2, 2))), Path::new("/d/Film [1] - part2.mkv"));
     }
 
     #[test]

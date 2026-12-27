@@ -73,10 +73,12 @@ struct BridgeTests {
         let menu = Commands.screenMenu(app)
         #expect(menu.setup)
         #expect(menu.entries.contains { $0.id == "tonight" })
-        for id in ["stats", "storage", "sync", "hidden", "diagnostics", "setup", "playing"] {
+        for id in ["storage", "sync", "hidden", "diagnostics", "setup", "playing"] {
             let screen = try await Commands.screen(app, id: id)
             #expect(!screen.title.isEmpty, "\(id)")
         }
+        // Those about a server say so.
+        await #expect(throws: (any Error).self) { try await Commands.screen(app, id: "stats") }
     }
 
     // MARK: The player's shim, line by line
@@ -161,7 +163,8 @@ struct BridgeTests {
         #expect(!Commands.snapshot(app).sections.isEmpty)
 
         #expect(try await !Commands.homeHubs(app).isEmpty)
-        for entry in Commands.screenMenu(app).entries {
+        // The calendar and the watchlist need plex.tv, which this sign-in leaves out.
+        for entry in Commands.screenMenu(app).entries where !["calendar", "watchlist"].contains(entry.id) {
             let screen = try await Commands.screen(app, id: entry.id)
             #expect(!screen.sections.isEmpty, "\(entry.id)")
         }
