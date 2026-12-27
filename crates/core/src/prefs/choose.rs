@@ -251,32 +251,33 @@ pub(super) fn media_is_hdr(m: &Media) -> bool {
     ["hdr", "dolby vision", "hlg"].iter().any(|k| name.contains(k)) || name.split(|c: char| !c.is_alphanumeric()).any(|w| w == "dv")
 }
 
+/// How far a version is from what the rules ask for; 0 is a perfect fit.
+pub(super) fn version_distance(r: &Resolved, m: &Media) -> i32 {
+    let mut s = 0;
+    if let Some(want) = r.resolution.rank() {
+        s += match media_resolution(m) {
+            // Closest wins; at equal distance the higher resolution does.
+            Some(have) => (have - want).abs() * 100 + i32::from(have < want),
+            None => 150,
+        };
+    }
+    if let Some(codec) = &r.codec
+        && m.video_codec.as_deref().map(codec_key).as_deref() != Some(codec.as_str())
+    {
+        s += 20;
+    }
+    match (r.hdr, media_is_hdr(m)) {
+        (HdrMode::Prefer, false) | (HdrMode::Avoid, true) => s += 30,
+        _ => {}
+    }
+    s
+}
+
 /// The index of the version of a title that best fits the rules; 0 (Plex's
 /// first) when the rules have no version preference or nothing fits better.
 pub fn pick_version(r: &Resolved, versions: &[Media]) -> usize {
     if versions.len() < 2 || !r.has_version_rules() {
         return 0;
     }
-    let want = r.resolution.rank();
-    let score = |m: &Media| {
-        let mut s = 0;
-        if let Some(want) = want {
-            s += match media_resolution(m) {
-                // Closest wins; at equal distance the higher resolution does.
-                Some(have) => (have - want).abs() * 100 + i32::from(have < want),
-                None => 150,
-            };
-        }
-        if let Some(codec) = &r.codec
-            && m.video_codec.as_deref().map(codec_key).as_deref() != Some(codec.as_str())
-        {
-            s += 20;
-        }
-        match (r.hdr, media_is_hdr(m)) {
-            (HdrMode::Prefer, false) | (HdrMode::Avoid, true) => s += 30,
-            _ => {}
-        }
-        s
-    };
-    versions.iter().enumerate().min_by_key(|(i, m)| (score(m), *i)).map_or(0, |(i, _)| i)
+    versions.iter().enumerate().min_by_key(|(i, m)| (version_distance(r, m), *i)).map_or(0, |(i, _)| i)
 }

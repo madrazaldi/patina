@@ -1,0 +1,1 @@
+[{ "account": "alice", "server": "mock-machine-0001", "show": null, "title": null, "rules": { "audioLanguages": ["eng"], "subtitleLanguages": null, "subtitles": "foreign", "forced": null, "avoidCommentary": true, "resolution": "1080", "codec": null, "hdr": "avoid" } }]

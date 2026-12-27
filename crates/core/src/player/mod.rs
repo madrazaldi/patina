@@ -44,6 +44,8 @@ use queue::*;
 use run::*;
 
 pub use files::play_files;
+pub use media::split_args;
+pub use patina_mpv::socket_path;
 
 /// This module's share of [`AppState`]: the running mpv and the loop that drives it.
 pub(crate) struct Service {
@@ -57,6 +59,10 @@ pub(crate) struct Service {
     generation: AtomicU64,
     /// Serializes starting mpv, so two quick play requests can never both start one.
     spawning: tokio::sync::Mutex<()>,
+    /// The mpv that was found new enough, by path and modification time.
+    checked: Mutex<Option<(String, Option<std::time::SystemTime>)>>,
+    /// The front end's own player, used instead of an mpv window while `player.integrated` is on.
+    engine: Mutex<Option<Arc<dyn crate::platform::Engine>>>,
 }
 
 impl Default for Service {
@@ -68,6 +74,8 @@ impl Default for Service {
             runs: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             spawning: tokio::sync::Mutex::const_new(()),
+            checked: Mutex::new(None),
+            engine: Mutex::new(None),
         }
     }
 }
@@ -94,6 +102,17 @@ impl std::error::Error for Superseded {}
 
 fn superseded(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Superseded>().is_some()
+}
+
+/// Offer a player inside the front end's own window. It is real mpv behind its IPC, so unlike
+/// [`crate::platform::Engine`]'s embedded engine nothing else changes.
+pub fn set_engine(app: &AppState, engine: Option<Arc<dyn crate::platform::Engine>>) {
+    *app.player.engine.lock().unwrap() = engine;
+}
+
+/// Whether the next playback opens inside the front end's window.
+pub fn integrated(app: &AppState) -> bool {
+    app.settings().player.integrated && app.player.engine.lock().unwrap().is_some()
 }
 
 /// Commands for the playback loop, which owns the queue and the player's state.
@@ -212,6 +231,7 @@ pub fn play(app: AppState, req: PlayRequest) {
     // The account and server this playback belongs to, for a failure reported after a switch.
     let origin = app.session().as_ref().map(Scope::of);
     app.clone().spawn(async move {
+        let req = crate::recommend::apply(&app, req).await;
         let retry = req.clone();
         if let Err(e) = run(app.clone(), req, origin.clone(), generation).await {
             if superseded(&e) || !is_current(&app, generation) {

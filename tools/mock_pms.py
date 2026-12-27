@@ -49,6 +49,14 @@ REPORT_DELAY = 0
 REPORT_STATUS = 200
 DROP_DOWNLOAD_ONCE = False
 DROPPED_DOWNLOAD = False
+# Length of each of movie 109's two files.
+PART_MS = 90000
+# Listings leave file sizes and bitrates out for movie 108, as some servers do.
+HIDE_SIZES = False
+# Segments a conversion is served in.
+SEGMENTS = 6
+# While this file exists every request but /identity's is refused, as in an outage.
+OUTAGE_FILE = None
 # --large N adds an "Archive" library (section 4) and a "Marathon" playlist (960) of N entries each,
 # to exercise paging, on-demand loading and cancellation.
 LARGE = 0
@@ -100,7 +108,52 @@ def stream_list(part_id):
     return streams
 
 
+def subtitle_file(stream_id):
+    """A sidecar subtitle: one line a second that names the stream it came from."""
+    return "\n".join(f"{n + 1}\n00:00:{n:02},000 --> 00:00:{n:02},900\nstream {stream_id} at {n}\n" for n in range(59))
+
+
+def sidecar(stream_id, code, language, **kw):
+    return {"id": stream_id, "streamType": 3, "codec": "srt", "format": "srt", "key": f"/library/streams/{stream_id}", "language": language,
+            "languageCode": code, "displayTitle": f"{language} (SRT External)", "extendedDisplayTitle": f"{language} (SRT External)", **kw}
+
+
+def versions():
+    """Movie 108 in two versions: 720p first, then 4K HDR."""
+    small, big = media_for("107")[0], media_for("107")[0]
+    small.update(id=1081, bitrate=3000)
+    small["Part"][0].update(id=1081, key="/library/parts/1081/1700000000/file.mkv", file="/media/movies/108-720.mkv")
+    big.update(id=1082, bitrate=48000, width=3840, height=2160, videoResolution="4k", videoCodec="hevc", audioCodec="truehd", audioChannels=8)
+    big["Part"][0].update(id=1082, key="/library/parts/1082/1700000000/file.mkv", file="/media/movies/108-2160.mkv", size=media_size("movie.mkv"))
+    video = big["Part"][0]["Stream"][0]
+    video.update(codec="hevc", height=2160, width=3840, displayTitle="4K HDR10 (HEVC)", colorTrc="smpte2084")
+    if HIDE_SIZES:
+        for m in (small, big):
+            m["Part"][0].pop("size")
+            m.pop("bitrate")
+    return [small, big]
+
+
+def split():
+    """Movie 109, a film split over two files, each with its own English and French subtitle files."""
+    one = media_for("107")[0]
+    one.update(id=1090, duration=2 * PART_MS)
+    parts = []
+    for n in (1, 2):
+        pid = 1090 + n
+        streams = [s for s in stream_list(pid) if s["streamType"] != 3]
+        streams += [sidecar(pid * 100 + 71, "eng", "English", selected=True), sidecar(pid * 100 + 72, "fra", "French")]
+        parts.append({"id": pid, "key": f"/library/parts/{pid}/1700000000/file.mkv", "duration": PART_MS, "file": f"/media/movies/109-cd{n}.mkv",
+                      "size": media_size("movie.mkv"), "container": "mkv", "Stream": streams})
+    one["Part"] = parts
+    return [one]
+
+
 def media_for(rk):
+    if rk == "108":
+        return versions()
+    if rk == "109":
+        return split()
     part_id = int(rk)
     hd = SEED > 0
     return [{
@@ -235,6 +288,8 @@ def lyrics(stream_id):
     return "\n".join(lines)
 
 
+# How often each conversion's playlist was read.
+PLAYLISTS = {}
 STATE = {}
 # Rating keys removed from Continue Watching.
 HIDDEN = set()
@@ -400,6 +455,8 @@ def find(rk):
         return big_movie(n - 10000)
     if n == 900 and not COLLECTION["gone"]:
         return collection()
+    if n == 950 and not PLAYLIST["gone"]:
+        return playlist()
     if n == 3000:
         return artist()
     if n == 3100:
@@ -596,6 +653,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_text(self, text, ctype="application/vnd.apple.mpegurl"):
+        body = text.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_file(self, path, ctype):
         global DROPPED_DOWNLOAD
         size = os.path.getsize(path)
@@ -690,6 +755,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         p, q = u.path, parse_qs(u.query)
+        if OUTAGE_FILE and os.path.exists(OUTAGE_FILE):
+            self.record("refused " + p, q)
+            self.close_connection = True
+            return
         if p == "/:/eventsource/notifications":
             return self.send_events()
         # --- play queue edits ----------------------------------------------------
@@ -740,12 +809,14 @@ class Handler(BaseHTTPRequestHandler):
             self.record("timeline", q)
             rk = q["ratingKey"][0]
             st = STATE.setdefault(rk, {})
+            st["lastViewedAt"] = int(time.time())
             st["viewOffset"] = 0 if q["state"][0] == "stopped" and int(q["time"][0]) >= int(q["duration"][0]) * 0.9 else int(q["time"][0])
             return self.send_json(mc())
         if p in ("/:/scrobble", "/:/unscrobble"):
             self.record(p[3:], q)
             st = STATE.setdefault(q["key"][0], {})
-            st["viewCount"] = 1 if p == "/:/scrobble" else 0
+            st["viewCount"] = st.get("viewCount", 0) + 1 if p == "/:/scrobble" else 0
+            st["lastViewedAt"] = int(time.time())
             st["viewOffset"] = 0
             return self.send_json(mc())
         if p == "/:/progress":
@@ -771,7 +842,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(mc())
         m = re.fullmatch(r"/library/streams/(\d+)", p)
         if m:
-            body = lyrics(int(m.group(1))).encode()
+            stream = int(m.group(1))
+            body = (subtitle_file(stream) if stream % 100 in (71, 72) else lyrics(stream)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -780,6 +852,31 @@ class Handler(BaseHTTPRequestHandler):
         # --- media -----------------------------------------------------------------
         if re.fullmatch(r"/library/parts/\d+/\d+/file\.mkv", p):
             return self.send_file(os.path.join(MEDIA, "movie.mkv"), "video/x-matroska")
+        # --- conversion: an HLS playlist whose segments are slices of the file ------
+        if p == "/video/:/transcode/universal/start.m3u8":
+            self.record("transcode start", q)
+            session = q["session"][0]
+            return self.send_text(f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nsession/{session}/base/index.m3u8\n")
+        if p in ("/video/:/transcode/universal/stop", "/video/:/transcode/universal/ping"):
+            self.record("transcode " + p.rsplit("/", 1)[1], q)
+            return self.send_json(mc())
+        m = re.fullmatch(r"/video/:/transcode/universal/session/([^/]+)/base/(index\.m3u8|(\d+)\.ts)", p)
+        if m:
+            if m.group(2) == "index.m3u8":
+                # The playlist grows: half of it at first, all of it on the next read.
+                seen = PLAYLISTS[m.group(1)] = PLAYLISTS.get(m.group(1), 0) + 1
+                upto = SEGMENTS if seen > 1 else SEGMENTS // 2
+                lines = "".join(f"#EXTINF:3.0,\n{n:05}.ts\n" for n in range(upto))
+                return self.send_text("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n" + lines + ("#EXT-X-ENDLIST\n" if upto == SEGMENTS else ""))
+            size, n = media_size("movie.mkv"), int(m.group(3))
+            with open(os.path.join(MEDIA, "movie.mkv"), "rb") as f:
+                f.seek(size * n // SEGMENTS)
+                body = f.read(size * (n + 1) // SEGMENTS - size * n // SEGMENTS)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if p == "/photo/:/transcode":
             src = q.get("url", [""])[0]
             m = re.search(r"/(thumb|art)/", src)
@@ -822,6 +919,31 @@ class Handler(BaseHTTPRequestHandler):
                  "Location": [{"id": 3, "path": "/media/music"}], "scannedAt": int(time.time()) - 7200},
             ] + ([{"key": "4", "title": "Archive", "type": "movie", "agent": "tv.plex.agents.movie", "scanner": "Plex Movie",
                    "Location": [{"id": 4, "path": "/media/archive"}], "scannedAt": int(time.time()) - 7200}] if LARGE else [])))
+        if p == "/library/all":
+            guid = q.get("guid", [""])[0]
+            if guid:
+                everything = all_movies() + all_shows() + [e for i in range(len(SHOW_TITLES)) for e in leaves(500 + i)]
+                return self.send_json(mc(Metadata=[m for m in everything if m.get("guid") == guid]))
+            if q.get("type") == ["4"]:
+                episodes = [e for i in range(len(SHOW_TITLES)) for e in leaves(500 + i)]
+                episodes.sort(key=lambda e: e.get("originallyAvailableAt", ""), reverse=True)
+                return self.send_json(page(episodes, q))
+        m = re.fullmatch(r"/library/parts/(\d+)/indexes/sd", p)
+        if m:
+            path = os.path.join(MEDIA, "index.bif")
+            if not os.path.exists(path):
+                return self.send_error(404)
+            with open(path, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+        if p == "/hubs/home/continueWatching":
+            cont = [m for m in all_movies() + [episode(0, 1, 2)] if (m.get("viewOffset") or m["type"] == "episode") and m["ratingKey"] not in HIDDEN]
+            return self.send_json(mc(Hub=[{"hubIdentifier": "home.continue", "title": "Continue Watching", "type": "mixed", "size": len(cont), "Metadata": cont}]))
         if p == "/hubs":
             movies = all_movies()
             cont = [m for m in movies + [episode(0, 1, 2)] if (m.get("viewOffset") or m["type"] == "episode") and m["ratingKey"] not in HIDDEN]
@@ -1004,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global MEDIA, DOWNLOAD_DELAY, DROP_DOWNLOAD_ONCE, RESUME_VALIDATOR, MISSING_METADATA, LARGE, REPORT_DELAY, REPORT_STATUS
-    global MACHINE, NAME, SEED, SEARCH_DELAY, SERVERS
+    global MACHINE, NAME, SEED, SEARCH_DELAY, SERVERS, PART_MS, HIDE_SIZES, OUTAGE_FILE
     ap = argparse.ArgumentParser()
     ap.add_argument("--media", default=".")
     ap.add_argument("--port", type=int, default=32499)
@@ -1020,7 +1142,14 @@ def main():
     ap.add_argument("--large", type=int, default=0, help="Add an Archive library and a Marathon playlist with this many entries")
     ap.add_argument("--report-delay", type=float, default=0, help="Seconds to hold timeline, scrobble and stream-selection requests")
     ap.add_argument("--report-status", type=int, default=200, help="Answer those requests with this HTTP status")
+    ap.add_argument("--part-ms", type=int, default=PART_MS, help="Length of each of movie 109's two files")
+    ap.add_argument("--hide-sizes", action="store_true", help="List movie 108 without file sizes or bitrates")
+    ap.add_argument("--outage-file", help="Refuse every request while this file exists")
+    ap.add_argument("--playlist", help="Rating keys in the Evening Mix playlist, comma separated")
     a = ap.parse_args()
+    if a.playlist:
+        PLAYLIST["items"] = a.playlist.split(",")
+    PART_MS, HIDE_SIZES, OUTAGE_FILE = a.part_ms, a.hide_sizes, a.outage_file
     NAME, MACHINE, SEED, SEARCH_DELAY = a.name, a.machine, a.seed, a.search_delay
     SERVERS = [(int(port), name, machine) for port, name, machine in (e.split(":") for e in a.servers.split(",") if e)]
     LARGE = a.large

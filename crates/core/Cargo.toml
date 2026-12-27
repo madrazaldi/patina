@@ -3,6 +3,7 @@ name = "patina-core"
 description = "Patina's app backend: session, player, downloads and live updates, shared by its front ends"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -18,9 +19,15 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 toml = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 directories = "6"
 sha2 = "0.11"
 discord-rich-presence = "1.1"
 fastrand = "2"
 fs2 = "0.4"
 tempfile = "3"
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+
+[[bench]]
+name = "library"
+harness = false

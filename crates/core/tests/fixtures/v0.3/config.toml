@@ -1,0 +1,58 @@
+client_id = "fixture-client"
+
+[auth]
+account_id = "alice"
+token = "fixture-token"
+
+[server]
+id = "mock-machine-0001"
+last_uri = "http://127.0.0.1:1/"
+
+[player]
+mpv_path = "/usr/bin/mpv"
+extra_args = "--fs"
+quality = "8m-1080"
+auto_skip_intro = true
+auto_skip_credits = false
+skip_key = "s"
+sync_streams = true
+watched_threshold = 0.85
+continuous = false
+media_controls = true
+discord = false
+discord_app_id = ""
+downloads_dir = ""
+
+[ui]
+accent = "teal"
+poster_size = 200
+hide_spoilers = true
+
+[ui.home_layouts."alice:mock-machine-0001"]
+order = ["home.continue"]
+hidden = ["home.ondeck"]
+shown = []
+compact_continue = true
+
+[[ui.saved_views]]
+id = "view-1"
+name = "Unwatched drama"
+scope = "alice:mock-machine-0001"
+library = "1"
+mediaType = 1
+sort = "titleSort"
+desc = false
+unwatched = true
+toggles = []
+picked = [{ filter = "genre", title = "Genre", value = "3", label = "Drama" }]
+
+[tui]
+show_inspector = false
+show_watch_status = true
+show_library_counts = true
+hide_watched = false
+accent = ""
+
+[seerr]
+url = "http://seerr.local:5055"
+api_key = "fixture-key"

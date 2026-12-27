@@ -1,0 +1,4 @@
+# Only `cargo run` and `cargo test` see this: development builds and tests keep sign-in tokens
+# in the settings file instead of your keychain.
+[env]
+PATINA_SECRETS = { value = "file", force = false }

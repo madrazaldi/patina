@@ -265,6 +265,8 @@ pub enum CoreEvent {
     Changes(Changes),
     Toast(Toast),
     Downloads(Vec<Download>),
+    /// Watches that wait to be synced to their servers changed (see [`crate::offline::queue`]).
+    SyncQueue(Vec<crate::offline::Waiting>),
     /// Playback sessions on the server changed.
     SessionsChanged,
     /// Volume, speed, chapters, repeat, sleep timer and diagnostics of the playing item; `None` when nothing plays.
@@ -288,6 +290,7 @@ impl CoreEvent {
             Self::Changes(_) => "library-changed",
             Self::Toast(_) => "toast",
             Self::Downloads(_) => "downloads",
+            Self::SyncQueue(_) => "sync-queue",
             Self::SessionsChanged => "sessions-changed",
             Self::PlaybackState(_) => "playback-state",
             Self::PlaybackFailure(_) => "playback-failure",
@@ -308,6 +311,7 @@ impl CoreEvent {
             Self::Changes(c) => serde_json::to_value(c),
             Self::Toast(t) => serde_json::to_value(t),
             Self::Downloads(d) => serde_json::to_value(d),
+            Self::SyncQueue(q) => serde_json::to_value(q),
             Self::SessionsChanged => Ok(Value::Null),
             Self::PlaybackState(s) => serde_json::to_value(s),
             Self::PlaybackFailure(f) => serde_json::to_value(f),
@@ -360,6 +364,10 @@ pub struct Inner {
     pub(crate) downloads: crate::downloads::Service,
     pub(crate) smart: crate::smart::Service,
     pub(crate) presence: crate::presence::Service,
+    pub(crate) network: crate::network::Service,
+    pub(crate) bif: crate::bif::Service,
+    pub(crate) browsing_offline: AtomicBool,
+    pub(crate) unified: crate::unified::Service,
 }
 
 /// Cheap handle to the shared state.
@@ -376,6 +384,7 @@ impl std::ops::Deref for AppState {
 impl AppState {
     /// Load the settings; background work runs on `runtime`.
     pub fn new(sink: Arc<dyn EventSink>, runtime: tokio::runtime::Handle) -> Self {
+        crate::migrate::run();
         let app = Self(Arc::new(Inner {
             sink,
             runtime,
@@ -403,11 +412,16 @@ impl AppState {
             downloads: Default::default(),
             smart: Default::default(),
             presence: Default::default(),
+            network: Default::default(),
+            unified: Default::default(),
+            bif: Default::default(),
+            browsing_offline: AtomicBool::new(false),
         }));
         let weak = Arc::downgrade(&app.0);
         app.spawn(async move {
             let mut downloads = String::new();
             let mut settings = String::new();
+            let mut outbox = 0;
             let mut ticks = 0;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -420,24 +434,32 @@ impl AppState {
                     crate::downloads::resume(&app);
                 }
                 let s = app.settings();
-                let next = serde_json::to_string(&(&s.player, &s.ui, &s.tui)).unwrap_or_default();
+                let next = serde_json::to_string(&(&s.player, &s.ui, &s.tui, &s.downloads, &s.unified, &s.app)).unwrap_or_default();
                 if next != settings { settings = next; app.emit(CoreEvent::SettingsChanged); }
                 ticks += 1;
                 // Smart downloads follow watch state; check now and then even when nothing announces a change.
                 if ticks % 150 == 5 {
                     crate::smart::reconcile_soon(&app);
                 }
+                let stamp = crate::offline::stamp();
+                if stamp != outbox {
+                    outbox = stamp;
+                    app.emit(CoreEvent::SyncQueue(crate::offline::queue(&app)));
+                }
                 if ticks % 15 == 1 {
-                    let syncing = app.clone();
-                    app.spawn(async move {
-                        if let Err(e) = crate::offline::sync(&syncing).await {
-                            tracing::debug!("offline progress remains queued: {e:#}");
-                        }
-                    });
+                    crate::offline::sync_soon(&app);
                 }
             }
         });
         app
+    }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Inner> {
+        Arc::downgrade(&self.0)
+    }
+
+    pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
+        Self(inner)
     }
 
     pub fn emit(&self, event: CoreEvent) {
@@ -523,6 +545,7 @@ impl AppState {
             if online {
                 self.bump();
                 crate::failure::on_reconnect(self);
+                crate::offline::sync_soon(self);
             }
         }
     }

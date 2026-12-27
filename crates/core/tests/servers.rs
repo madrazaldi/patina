@@ -316,3 +316,64 @@ async fn a_playback_failure_is_not_retried_on_another_server() {
     failure::record(&app, report());
     assert!(failure::current(&app).is_none());
 }
+
+#[tokio::test]
+async fn several_servers_read_as_one_library() {
+    use patina_core::unified::{self, Sort};
+    let (alpha, beta) = (Mock::start("Alpha", "alpha-one", 0, &[]), Mock::start("Beta", "beta-one", 1, &[]));
+    let app = app(&alpha, &[&beta]);
+
+    let health = unified::health(&app).await;
+    assert_eq!(health.iter().map(|h| (h.name.as_str(), h.reachable, h.included)).collect::<Vec<_>>(), [("Alpha", true, true), ("Beta", true, true)]);
+    assert!(health.iter().all(|h| h.latency_ms.is_some() && h.connection.as_deref() == Some("local")));
+
+    let mut titles = Vec::new();
+    loop {
+        let page = unified::library(&app, patina_plex::MediaType::Movie, Sort::Title, false, titles.len(), 7).await.unwrap();
+        if page.titles.is_empty() {
+            assert_eq!(page.total, titles.len(), "the total is exact once everything was read");
+            break;
+        }
+        titles.extend(page.titles);
+    }
+    let shared = titles.iter().filter(|t| t.servers.len() == 2).count();
+    assert!(shared > 0, "titles on both servers are listed once");
+    assert!(titles.iter().any(|t| t.item.server_id() == Some("beta-one")), "what only the other server has is there");
+    let keys: std::collections::HashSet<String> = titles.iter().map(|t| xsearch::group_key(&t.item)).collect();
+    assert_eq!(keys.len(), titles.len());
+
+    let going = unified::continue_watching(&app, 10).await.unwrap();
+    assert!(!going.is_empty());
+    assert!(!unified::recently_added(&app, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_recommended_copy_is_the_one_this_connection_carries() {
+    use patina_core::recommend;
+    let (alpha, beta) = (Mock::start("Alpha", "alpha-best", 0, &[]), Mock::start("Beta", "beta-best", 1, &[]));
+    let app = app(&alpha, &[&beta]);
+    let found = xsearch::search_all(&app, "e", |_| ()).await;
+    let shared = found.groups.iter().find(|g| g.copies.len() == 2 && g.kind == "movie").expect("a film on both servers");
+    let list = recommend::choices(&app, &shared.copies[0].item).await;
+    assert!(list.iter().any(|c| c.server_id == "alpha-best") && list.iter().any(|c| c.server_id == "beta-best"), "{list:#?}");
+    assert!(list[0].direct && list[0].reasons.contains(&"Local connection".to_string()), "{:?}", list[0].reasons);
+    assert!(list.windows(2).all(|w| w[0].score >= w[1].score));
+}
+
+#[tokio::test]
+async fn every_screen_loads() {
+    use patina_core::screens;
+    let (alpha, beta) = (Mock::start("Alpha", "alpha-screens", 0, &[]), Mock::start("Beta", "beta-screens", 1, &[]));
+    let app = app(&alpha, &[&beta]);
+    // These two ask plex.tv.
+    for (id, ..) in screens::MENU.iter().filter(|(id, ..)| !matches!(*id, "calendar" | "watchlist")) {
+        let s = screens::load(&app, id).await.unwrap_or_else(|e| panic!("{id}: {e:#}"));
+        assert!(!s.title.is_empty() && !s.sections.is_empty(), "{id}: {s:?}");
+        println!("{id}: {}", s.sections.iter().map(|x| format!("{} ({})", x.title, serde_json::to_string(&x.body).unwrap().len())).collect::<Vec<_>>().join(", "));
+    }
+    let versions = screens::load(&app, "versions?key=108").await.unwrap();
+    let screens::Body::Rows(rows) = &versions.sections[0].body else { panic!("rows") };
+    assert_eq!(rows[0].value, "Recommended");
+    assert!(screens::load(&app, "nonsense").await.is_err());
+    assert!(screens::act(&app, "nonsense").await.is_err());
+}

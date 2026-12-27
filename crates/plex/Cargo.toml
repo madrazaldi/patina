@@ -3,6 +3,7 @@ name = "patina-plex"
 description = "Async client covering the Plex Media Server and plex.tv APIs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

@@ -3,7 +3,8 @@
 #[allow(unused_imports)]
 use super::*;
 
-pub(super) fn split_args(s: &str) -> Vec<String> {
+/// Split arguments as a shell does, with quotes.
+pub fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -35,9 +36,37 @@ pub(super) fn part_of(item: &Metadata, media_index: usize) -> Option<&Part> {
     item.media.get(media_index).or(item.media.first())?.parts.first()
 }
 
+/// Every file of a version, in playing order.
+pub(super) fn parts_of(item: &Metadata, media_index: usize) -> &[Part] {
+    item.media.get(media_index).or(item.media.first()).map(|m| m.parts.as_slice()).unwrap_or(&[])
+}
+
 pub(super) struct Loaded {
+    /// What the player opens: one address, also for a film split over several files.
     pub(super) url: String,
-    pub(super) transcode_session: Option<String>,
+    /// The files behind it when there are several, with their length in ms, for an engine that
+    /// joins them itself.
+    pub(super) parts: Vec<(String, i64)>,
+    /// One per file when the server converts them.
+    pub(super) transcode_sessions: Vec<String>,
+}
+
+impl Loaded {
+    fn new(files: Vec<(String, i64)>, transcode_sessions: Vec<String>) -> Self {
+        let several = files.len() > 1;
+        let url = match crate::platform::embedded() {
+            // Its engine reads `parts` from the hint.
+            true => files.first().map(|(url, _)| url.clone()).unwrap_or_default(),
+            false => joined(&files),
+        };
+        Self { url, parts: if several { files } else { Vec::new() }, transcode_sessions }
+    }
+}
+
+/// mpv's address for files played as one.
+pub(super) fn joined(files: &[(String, i64)]) -> String {
+    let files: Vec<(String, Option<f64>)> = files.iter().map(|(f, ms)| (f.clone(), (*ms > 0).then(|| *ms as f64 / 1000.0))).collect();
+    patina_mpv::joined(&files)
 }
 
 /// Whether `item` plays through the transcoder rather than from its file.
@@ -46,32 +75,59 @@ pub(super) fn transcoded(item: &Metadata, quality: &Quality, live: bool) -> bool
 }
 
 pub(super) fn media_url(server: &PlexServer, item: &Metadata, media_index: usize, quality: &Quality, live: bool) -> Result<Loaded> {
+    let parts = parts_of(item, media_index);
     if transcoded(item, quality, live) {
-        let session = uuid::Uuid::new_v4().to_string();
-        let opts = TranscodeOptions {
-            session: session.clone(),
-            media_index,
-            max_video_bitrate: quality.kbps,
-            video_resolution: quality.kbps.map(|_| quality.resolution.to_string()),
-            subtitles: "burn".into(),
-            ..Default::default()
-        };
         let key = item.key.as_deref().ok_or_else(|| anyhow!("item has no key"))?;
-        let url = server.transcode_url(key, &opts)?;
-        return Ok(Loaded { url: url.to_string(), transcode_session: Some(session) });
+        let (mut files, mut sessions) = (Vec::new(), Vec::new());
+        for part_index in 0..parts.len().max(1) {
+            let session = uuid::Uuid::new_v4().to_string();
+            let opts = TranscodeOptions {
+                session: session.clone(),
+                media_index,
+                part_index,
+                max_video_bitrate: quality.kbps,
+                video_resolution: quality.kbps.map(|_| quality.resolution.to_string()),
+                subtitles: "burn".into(),
+                ..Default::default()
+            };
+            files.push((server.transcode_url(key, &opts)?.to_string(), parts.get(part_index).and_then(|p| p.duration).unwrap_or(0)));
+            sessions.push(session);
+        }
+        return Ok(Loaded::new(files, sessions));
     }
-    let part = part_of(item, media_index).ok_or_else(|| anyhow!("\"{}\" has no playable file", item.title()))?;
-    let key = part.key.as_deref().ok_or_else(|| anyhow!("media part has no key"))?;
-    Ok(Loaded { url: server.url(key)?.to_string(), transcode_session: None })
+    let files = parts
+        .iter()
+        .map(|p| {
+            let key = p.key.as_deref().ok_or_else(|| anyhow!("media part has no key"))?;
+            Ok((server.url(key)?.to_string(), p.duration.unwrap_or(0)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(!files.is_empty(), "\"{}\" has no playable file", item.title());
+    Ok(Loaded::new(files, Vec::new()))
+}
+
+/// The subtitle files of `first` (a stream of the first part) in every part, when each part has
+/// its counterpart: the same language and kind, in the same order.
+pub(super) fn sidecar_files(parts: &[Part], first: &patina_plex::Stream) -> Vec<(String, i64)> {
+    let same = |s: &patina_plex::Stream| {
+        s.is_external() && s.language_code == first.language_code && s.forced == first.forced && s.hearing_impaired == first.hearing_impaired
+    };
+    let nth = parts.first().map_or(0, |p| p.subtitle_streams().filter(|s| same(s)).position(|s| s.id == first.id).unwrap_or(0));
+    let all: Option<Vec<(String, i64)>> =
+        parts.iter().map(|p| Some((p.subtitle_streams().filter(|s| same(s)).nth(nth)?.key.clone()?, p.duration.unwrap_or(0)))).collect();
+    // A counterpart is missing somewhere: the first part's file still serves the first part.
+    all.unwrap_or_else(|| first.key.clone().map(|k| vec![(k, 0)]).unwrap_or_default())
 }
 
 /// The loadfile option an embedded engine reads (see [`crate::platform::Engine`]): what mpv would
 /// find out by itself, or show in its own window. JSON with `title`, `subtitle`, `artwork`,
 /// `durationMs`, `audioOnly`, `live` and `externalSubtitles` (`url`, `title`, `language`,
-/// `forced`, `hearingImpaired`, `format`), the sidecars that `sub-add` will name by URL.
+/// `forced`, `hearingImpaired`, `format`), the sidecars that `sub-add` will name by URL. A film
+/// in several files adds `parts` (`url`, `durationMs`), to be played as one, and `files` to each
+/// sidecar: its counterpart for every part.
 pub(super) const ENGINE_HINT: &str = "x-patina-item";
 
-pub(super) fn engine_hint(server: Option<&PlexServer>, item: &Metadata, media_index: usize, audio_only: bool, live: bool, sidecars: bool) -> String {
+pub(super) fn engine_hint(server: Option<&PlexServer>, item: &Metadata, media_index: usize, audio_only: bool, live: bool, sidecars: bool, parts: &[(String, i64)]) -> String {
     let subtitle = match item.kind() {
         "episode" => Some(format!("{} · {}", item.grandparent_title.as_deref().unwrap_or(""), item.episode_code())),
         "track" => Some([item.grandparent_title.as_deref(), item.parent_title.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" — ")),
@@ -92,6 +148,11 @@ pub(super) fn engine_hint(server: Option<&PlexServer>, item: &Metadata, media_in
                             "forced": s.forced,
                             "hearingImpaired": s.hearing_impaired,
                             "format": s.codec.clone().or_else(|| s.format.clone()),
+                            "files": if parts.len() > 1 {
+                                sidecar_files(parts_of(item, media_index), s).into_iter().filter_map(|(key, _)| server.url(&key).ok()).map(|u| u.to_string()).collect()
+                            } else {
+                                Vec::new()
+                            },
                         }))
                     })
                     .collect()
@@ -107,12 +168,13 @@ pub(super) fn engine_hint(server: Option<&PlexServer>, item: &Metadata, media_in
         "audioOnly": audio_only,
         "live": live,
         "externalSubtitles": externals,
+        "parts": parts.iter().map(|(url, ms)| json!({ "url": url, "durationMs": ms })).collect::<Vec<_>>(),
     })
     .to_string()
 }
 
 /// The state of an item as it starts: from the queue entry alone, since the full item is fetched afterwards.
-pub(super) fn begin(item: &Metadata, uid: u64, media_index: usize, transcode_session: Option<String>) -> Current {
+pub(super) fn begin(item: &Metadata, uid: u64, media_index: usize, transcode_sessions: Vec<String>) -> Current {
     Current {
         uid,
         duration_ms: item.duration.unwrap_or(0),
@@ -122,7 +184,7 @@ pub(super) fn begin(item: &Metadata, uid: u64, media_index: usize, transcode_ses
         time_ms: 0,
         paused: false,
         reached_end: false,
-        transcode_session,
+        transcode_sessions,
         applying_until: Instant::now() + Duration::from_secs(3),
         sidecars: HashMap::new(),
         active_marker: None,
@@ -137,20 +199,20 @@ pub(super) fn begin(item: &Metadata, uid: u64, media_index: usize, transcode_ses
 }
 
 pub(super) fn timeline_op(c: &Current, state: TimelineState) -> Option<Op> {
-    timeline_at(c, state, c.time_ms)
+    timeline_at(c, state, c.time_ms).map(Op::Timeline)
 }
 
-pub(super) fn timeline_at(c: &Current, state: TimelineState, time_ms: i64) -> Option<Op> {
+pub(super) fn timeline_at(c: &Current, state: TimelineState, time_ms: i64) -> Option<TimelineUpdate> {
     let (rk, key) = (c.item.rating_key.clone()?, c.item.key.clone()?);
-    Some(Op::Timeline(TimelineUpdate {
+    Some(TimelineUpdate {
         rating_key: rk,
         key,
         state,
         time_ms,
         duration_ms: c.duration_ms,
         play_queue_item_id: c.item.play_queue_item_id,
-        session: c.transcode_session.clone(),
-    }))
+        session: c.transcode_sessions.first().cloned(),
+    })
 }
 
 pub(super) fn tracks(list: &Value) -> Vec<&Value> {
@@ -177,9 +239,15 @@ pub(super) async fn apply_plex_streams(server: &PlexServer, mpv: &Mpv, c: &mut C
 
     let selected_sub = part.subtitle_streams().find(|s| s.selected).cloned();
     for s in part.subtitle_streams().filter(|s| s.is_external()) {
-        let (Some(key), Some(id)) = (s.key.as_deref(), s.id) else { continue };
-        let Ok(url) = server.url(key) else { continue };
-        let url = url.to_string();
+        let Some(id) = s.id else { continue };
+        let files: Vec<(String, i64)> = sidecar_files(parts_of(&c.item, c.media_index), s)
+            .into_iter()
+            .filter_map(|(key, ms)| Some((server.url(&key).ok()?.to_string(), ms)))
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        let url = if crate::platform::embedded() { files[0].0.clone() } else { joined(&files) };
         let flag = if selected_sub.as_ref().and_then(|x| x.id) == Some(id) { "select" } else { "auto" };
         let lang = s.language_code.clone().unwrap_or_default();
         if mpv.sub_add(&url, flag, &s.short_label(), &lang).await.is_ok() {

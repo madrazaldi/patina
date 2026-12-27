@@ -75,6 +75,9 @@ struct Saved {
     /// Most bytes all downloads together may use before policies stop adding.
     budget: Option<u64>,
     policies: Vec<Policy>,
+    /// Real sizes, by download id, of files that turned out not to fit: the listing had none,
+    /// or a smaller one.
+    sizes: std::collections::BTreeMap<String, u64>,
 }
 
 fn path() -> PathBuf {
@@ -218,7 +221,33 @@ pub fn watch_order(target: Target, mut items: Vec<Metadata>) -> Vec<Metadata> {
     items
 }
 
-fn candidates(items: &[Metadata], scope: &crate::prefs::Scope, offline_watched: &HashSet<String>) -> Vec<Candidate> {
+/// Whether a policy's download still fits the budget now that it is known to take `size` bytes.
+pub(crate) fn fits(app: &AppState, id: &str, size: u64) -> bool {
+    let Some(budget) = load().budget else { return true };
+    let others: u64 = downloads::list(app).iter().filter(|d| d.id != id).map(|d| d.size.max(0) as u64).sum();
+    others.saturating_add(size) <= budget
+}
+
+/// Remember the real size of a download that did not fit, so it is not queued again until it does.
+pub(crate) fn over_budget(d: &Download, size: u64) {
+    tracing::info!("“{}” is {size} bytes, more than the storage budget has left", d.item.full_title());
+    if let Err(e) = update(|saved| {
+        saved.sizes.insert(d.id.clone(), size);
+        while saved.sizes.len() > 500 {
+            saved.sizes.pop_first();
+        }
+    }) {
+        tracing::warn!("smart downloads: {e:#}");
+    }
+}
+
+fn candidates(
+    items: &[Metadata],
+    scope: &crate::prefs::Scope,
+    offline_watched: &HashSet<String>,
+    quality: Option<&str>,
+    sizes: &std::collections::BTreeMap<String, u64>,
+) -> Vec<Candidate> {
     items
         .iter()
         .filter(|m| m.is_playable() && !m.media.is_empty())
@@ -227,7 +256,10 @@ fn candidates(items: &[Metadata], scope: &crate::prefs::Scope, offline_watched: 
             Candidate {
                 rating_key: m.rating_key().to_string(),
                 watched: m.is_watched() || offline_watched.contains(&id),
-                size: m.media.first().and_then(|m| m.parts.first()).and_then(|p| p.size).unwrap_or(0),
+                size: sizes.get(&id).map_or_else(
+                    || downloads::expected_size(m, crate::prefs::media_index(Some(scope), m, None), quality),
+                    |s| *s as i64,
+                ),
                 id,
             }
         })
@@ -334,8 +366,12 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
 
     let all = downloads::list(app);
     let (held, outside) = split(&all, &scope);
-    let fetched: Vec<Fetched> =
-        items.iter().map(|(p, list)| Fetched { policy: p, candidates: candidates(list, &scope, &offline_watched) }).collect();
+    let settings = app.settings().downloads;
+    let quality = settings.quality().kbps.map(|_| settings.quality().id);
+    let fetched: Vec<Fetched> = items
+        .iter()
+        .map(|(p, list)| Fetched { policy: p, candidates: candidates(list, &scope, &offline_watched, quality, &saved.sizes) })
+        .collect();
     let plan = evaluate(&fetched, &held, &known, outside, saved.budget);
     report.over_budget = plan.over_budget;
 
@@ -366,6 +402,16 @@ pub async fn reconcile(app: &AppState) -> Result<Report> {
         notify(app);
     }
     Ok(report)
+}
+
+/// Whether a round is waiting to run.
+pub fn reconcile_pending(app: &AppState) -> bool {
+    app.smart.pending.load(Ordering::SeqCst)
+}
+
+/// How many downloads turned out bigger than the budget had room for.
+pub fn known_sizes() -> usize {
+    load().sizes.len()
 }
 
 /// Reconcile shortly, coalescing requests; no more than once every 20 seconds.
@@ -705,6 +751,7 @@ mod tests {
             validator: None,
             source_key: None,
             policy: Some("a".into()),
+            ..Default::default()
         };
         let all = [mk("home", "alice", 10), mk("home", "bob", 20), mk("away", "alice", 40)];
         let (held, outside) = split(&all, &scope);
@@ -753,7 +800,7 @@ mod tests {
         let mut no_file = episode(1, 4, "e4");
         no_file.kind = Some("episode".into());
         let watched_offline: HashSet<String> = ["home:alice:e2".to_string()].into();
-        let c = candidates(&[seen, offline, fresh, no_file], &scope, &watched_offline);
+        let c = candidates(&[seen, offline, fresh, no_file], &scope, &watched_offline, None, &Default::default());
         assert_eq!(c.iter().map(|c| (c.rating_key.as_str(), c.watched, c.size)).collect::<Vec<_>>(), [("e1", true, 500), ("e2", true, 500), ("e3", false, 500)]);
     }
 }

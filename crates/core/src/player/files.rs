@@ -33,16 +33,18 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
     controls::apply_saved(&app, &mpv).await;
     let mut tracker = Tracker::new(ConnectionInfo::offline());
     for download in &files {
-        let path = download.file.as_deref().ok_or_else(|| anyhow!("Downloaded file is missing"))?;
+        let files: Vec<(String, i64)> = download.files().into_iter().map(|(f, ms)| (f.to_string(), ms)).collect();
+        let first = files.first().map(|(f, _)| f.clone()).ok_or_else(|| anyhow!("Downloaded file is missing"))?;
+        let path = if crate::platform::embedded() { first } else { joined(&files) };
         let mut opts = vec![
             ("force-media-title", download.item.full_title()),
             ("start", format!("{:.3}", crate::offline::position(download) as f64 / 1000.0)),
         ];
         if crate::platform::embedded() {
             let audio_only = queue_kind(&download.item) == "audio";
-            opts.push((ENGINE_HINT, engine_hint(None, &download.item, 0, audio_only, false, false)));
+            opts.push((ENGINE_HINT, engine_hint(None, &download.item, 0, audio_only, false, false, if files.len() > 1 { &files } else { &[] })));
         }
-        mpv.loadfile(path, "append", &opts).await?;
+        mpv.loadfile(&path, "append", &opts).await?;
     }
     mpv.set_property("playlist-pos", 0).await?;
 
@@ -60,7 +62,12 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
     while let Some(ev) = events.recv().await {
         match ev {
             Event::Shutdown => { save(&np, false); break; },
-            Event::FileLoaded => played_any = true,
+            Event::FileLoaded => {
+                played_any = true;
+                if let Some(d) = np.as_ref().and_then(|n| files.get(n.queue_pos)) {
+                    add_sidecars(&mpv, d).await;
+                }
+            }
             Event::StartFile { .. } => {
                 tracker.new_item(&[]);
                 tracker.publish(&app, true);
@@ -149,4 +156,79 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
         controls::finished(&app);
     }
     Ok(())
+}
+
+/// Give mpv the subtitle files bundled with a download, starting with the one that was chosen.
+async fn add_sidecars(mpv: &Mpv, d: &crate::downloads::Download) {
+    if d.subtitles.is_empty() {
+        return;
+    }
+    let present: Vec<String> = mpv
+        .get_property("track-list")
+        .await
+        .map(|list| tracks(&list).iter().filter_map(|t| t["external-filename"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    for (label, language, selected, files) in sidecar_tracks(d) {
+        let url = if crate::platform::embedded() { files[0].0.clone() } else { joined(&files) };
+        // mpv finds files named like the video by itself; adding them again would list them twice.
+        if files.len() == 1 && present.contains(&url) && !selected {
+            continue;
+        }
+        let flag = if selected { "cached" } else { "auto" };
+        if let Err(e) = mpv.sub_add(&url, flag, &label, &language).await {
+            tracing::debug!("could not add downloaded subtitles: {e}");
+        }
+    }
+}
+
+type SidecarTrack = (String, String, bool, Vec<(String, i64)>);
+
+/// The bundled subtitle files as tracks: a track of a film in several files has one per file.
+fn sidecar_tracks(d: &crate::downloads::Download) -> Vec<SidecarTrack> {
+    let durations: Vec<i64> = match &d.quality {
+        // Converted into one file, but its subtitles are still per original file.
+        Some(_) => d.item.media.get(d.media_index.unwrap_or(0)).map(|m| m.parts.iter().map(|p| p.duration.unwrap_or(0)).collect()).unwrap_or_default(),
+        None => d.parts.iter().map(|p| p.duration_ms).collect(),
+    };
+    let length = |part: usize| durations.get(part).copied().unwrap_or(0);
+    let parts = durations.len().max(1);
+    let mut out: Vec<SidecarTrack> = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    for (i, s) in d.subtitles.iter().enumerate().filter(|(_, s)| s.part == 0) {
+        used.insert(i);
+        let mut files = vec![(s.file.clone(), length(0))];
+        for part in 1..parts {
+            let twin = d.subtitles.iter().enumerate().find(|(j, t)| t.part == part && t.label == s.label && t.language == s.language && !used.contains(j));
+            let Some((j, twin)) = twin else { break };
+            used.insert(j);
+            files.push((twin.file.clone(), length(part)));
+        }
+        if files.len() < parts {
+            files.truncate(1);
+        }
+        out.push((s.label.clone(), s.language.clone(), s.selected, files));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloads::{Download, Part, Sidecar};
+
+    #[test]
+    fn bundled_subtitles_of_every_part_become_one_track() {
+        let sub = |file: &str, label: &str, part: usize, selected: bool| Sidecar { file: file.into(), label: label.into(), part, selected, ..Default::default() };
+        let part = |ms: i64| Part { duration_ms: ms, ..Default::default() };
+        let d = Download {
+            parts: vec![part(6000), part(5000)],
+            subtitles: vec![sub("1.en.srt", "English", 0, true), sub("1.fr.srt", "French", 0, false), sub("2.en.srt", "English", 1, true)],
+            ..Default::default()
+        };
+        let tracks = sidecar_tracks(&d);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].3, [("1.en.srt".to_string(), 6000), ("2.en.srt".to_string(), 5000)]);
+        assert!(tracks[0].2);
+        assert_eq!(tracks[1].3.len(), 1, "French has no second file; the first still serves");
+    }
 }

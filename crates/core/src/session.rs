@@ -149,10 +149,14 @@ pub async fn sign_in_manual(app: &AppState, url: &str, token: &str) -> Result<()
     Ok(())
 }
 
-async fn activate(app: &AppState, session: Session) -> Result<()> {
+async fn activate(app: &AppState, mut session: Session) -> Result<()> {
     let account = crate::offline::account(&session);
+    // What is browsed now can be browsed again while the server is away.
+    session.server = crate::cache::attach(session.server, &account, &session.server_id, false);
     let sections = session.server.sections().await.context("loading libraries")?;
     app.update_settings(|s| s.auth.account_id = Some(account));
+    app.browsing_offline.store(false, Ordering::Relaxed);
+    crate::cache::remember(&session);
     app.set_connected(true);
     *app.pending.lock().unwrap() = None;
     app.set_session(Some(session), sections.into_iter().filter(|d| !d.hidden).collect());
@@ -211,6 +215,8 @@ pub fn sign_out(app: &AppState) {
         s.server = Default::default();
     });
     forget_account(app);
+    crate::cache::clear();
+    app.browsing_offline.store(false, Ordering::Relaxed);
     *app.pending.lock().unwrap() = None;
     app.set_session(None, Vec::new());
     app.set_stage(Stage::Login);
@@ -221,6 +227,7 @@ pub fn sign_out(app: &AppState) {
 fn forget_account(app: &AppState) {
     crate::seerr::reset(app);
     crate::servers::clear(app);
+    crate::unified::clear(app);
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

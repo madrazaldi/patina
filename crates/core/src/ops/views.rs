@@ -104,6 +104,26 @@ pub fn remove(app: &AppState, id: &str) -> Result<()> {
     })
 }
 
+/// The saved view with this id.
+pub(crate) fn find(stored: &[Value], id: &str) -> Option<SavedView> {
+    stored.iter().filter_map(parse).find(|v| v.id == id)
+}
+
+impl SavedView {
+    /// The library request that lists this view.
+    pub fn query(&self, size: u32) -> patina_plex::LibraryQuery {
+        let mut filters = patina_plex::Params::new();
+        for t in &self.toggles {
+            filters.push(t.as_str(), 1);
+        }
+        for p in &self.picked {
+            filters.push(p.filter.as_str(), &p.value);
+        }
+        let sort = if self.sort.is_empty() { None } else { Some(format!("{}{}", self.sort, if self.desc { ":desc" } else { "" })) };
+        patina_plex::LibraryQuery { kind: u32::try_from(self.media_type).ok().filter(|k| *k > 0), sort, unwatched: self.unwatched, filters, start: 0, size }
+    }
+}
+
 fn parse(v: &Value) -> Option<SavedView> {
     serde_json::from_value(v.clone()).ok().filter(|v: &SavedView| !v.id.is_empty())
 }

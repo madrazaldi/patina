@@ -206,6 +206,13 @@ impl PlexTv {
         Ok(env.media_container.metadata.into_iter().next())
     }
 
+    /// The seasons of a show, or the episodes of a season, in Plex's catalogue.
+    pub async fn discover_children(&self, discover_id: &str) -> Result<Vec<Metadata>> {
+        let params = Params::new().set("X-Plex-Container-Start", 0).set("X-Plex-Container-Size", 200);
+        let env: Envelope = self.get(METADATA, &format!("/library/metadata/{discover_id}/children"), &params).await?;
+        Ok(env.media_container.metadata)
+    }
+
     /// Search Plex's global catalogue (movies & shows not necessarily on any server).
     pub async fn discover_search(&self, query: &str, limit: u32) -> Result<Vec<Metadata>> {
         let params = Params::new()

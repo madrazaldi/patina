@@ -22,6 +22,9 @@ pub struct Settings {
     pub tui: TuiSettings,
     /// The Seerr instance the desktop app requests titles from.
     pub seerr: SeerrSettings,
+    pub downloads: DownloadSettings,
+    pub unified: UnifiedSettings,
+    pub app: AppSettings,
 }
 
 impl Default for Settings {
@@ -34,6 +37,9 @@ impl Default for Settings {
             ui: UiSettings::default(),
             tui: TuiSettings::default(),
             seerr: SeerrSettings::default(),
+            downloads: DownloadSettings::default(),
+            unified: UnifiedSettings::default(),
+            app: AppSettings::default(),
         }
     }
 }
@@ -87,6 +93,114 @@ pub struct PlayerSettings {
     pub discord_app_id: String,
     /// Where downloads for offline playback go; a default folder when empty.
     pub downloads_dir: String,
+    /// Play inside Patina's own window (libmpv) instead of opening mpv (desktop app only).
+    pub integrated: bool,
+    /// Start the recommended copy of a title: the best server and version for this connection.
+    pub smart_play: bool,
+    /// Suggest another copy or a lower quality when playback keeps stopping to buffer.
+    pub suggest_on_buffering: bool,
+    pub subtitle_style: SubtitleStyle,
+    /// Pause after this many episodes in a row; 0 never does.
+    pub intermission_every: u32,
+    /// How long an intermission lasts, in minutes; 0 waits until you continue.
+    pub intermission_minutes: u32,
+    /// Seconds to count down before the next episode starts; 0 starts it at once.
+    pub up_next_seconds: u32,
+}
+
+/// How subtitles look. Unset fields leave mpv.conf and the subtitle file in charge.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleStyle {
+    /// Percent of mpv's normal size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// `#rrggbb`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Draw a dark box behind the text instead of an outline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    /// Percent of the picture's height, 100 at the bottom.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+    /// Use this style for ASS subtitles too, which bring their own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_ass: Option<bool>,
+}
+
+/// How downloads are made and when they may run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadSettings {
+    /// Quality preset id (see [`QUALITIES`]); anything but `original` is converted by the server
+    /// first, to save storage.
+    pub quality: String,
+    /// Subtitle files to bundle: `preferred` (the ones playback would use), `all` or `none`.
+    pub subtitles: String,
+    /// Wait for Wi-Fi or a cable.
+    pub wifi_only: bool,
+    /// Only transfer between `from_hour` and `to_hour` (0 to 23, local time; may cross midnight).
+    pub scheduled: bool,
+    pub from_hour: u32,
+    pub to_hour: u32,
+    /// Most kilobytes per second to use; 0 is no limit.
+    pub limit_kbs: u32,
+}
+
+impl Default for DownloadSettings {
+    fn default() -> Self {
+        Self {
+            quality: "original".into(),
+            subtitles: "preferred".into(),
+            wifi_only: false,
+            scheduled: false,
+            from_hour: 1,
+            to_hour: 7,
+            limit_kbs: 0,
+        }
+    }
+}
+
+impl DownloadSettings {
+    pub fn quality(&self) -> &'static Quality {
+        quality(&self.quality).unwrap_or(&QUALITIES[0])
+    }
+}
+
+/// Using several servers as one library.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnifiedSettings {
+    /// Server ids, most preferred first; servers not listed follow by name.
+    pub order: Vec<String>,
+    /// Servers left out of the combined Home, libraries and recommendations.
+    pub excluded: Vec<String>,
+    /// Show every server's rows on Home.
+    pub home: bool,
+}
+
+/// The app itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Ask GitHub once a day whether there is a newer release.
+    pub check_updates: bool,
+    /// The first-run guide was finished or dismissed.
+    pub setup_done: bool,
+    /// Where sign-in tokens are kept: `auto` (the system's credential store, or this file when
+    /// there is none) or `file`.
+    pub credentials: String,
+    /// Skip animations: `system` (follow the OS where it can be asked), `on` or `off`.
+    pub reduce_motion: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self { check_updates: true, setup_done: false, credentials: "auto".into(), reduce_motion: "system".into() }
+    }
 }
 
 impl Default for PlayerSettings {
@@ -105,6 +219,13 @@ impl Default for PlayerSettings {
             discord: false,
             discord_app_id: String::new(),
             downloads_dir: String::new(),
+            integrated: false,
+            smart_play: false,
+            suggest_on_buffering: true,
+            subtitle_style: SubtitleStyle::default(),
+            intermission_every: 0,
+            intermission_minutes: 10,
+            up_next_seconds: 0,
         }
     }
 }
@@ -143,11 +264,26 @@ pub struct UiSettings {
     pub poster_size: u32,
     /// Blur thumbnails and summaries of unwatched episodes.
     pub hide_spoilers: bool,
+    /// Rows added to Home from saved filters, in order.
+    pub home_rows: Vec<HomeRow>,
+}
+
+/// A Home row that lists what a saved library view finds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeRow {
+    pub id: String,
+    /// `account:server`, as saved views use.
+    pub scope: String,
+    /// Id of the saved view (see [`crate::ops::views`]).
+    pub view: String,
+    /// Shown instead of the view's name.
+    pub title: String,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { accent: "paper".into(), poster_size: 160, hide_spoilers: false, saved_views: Vec::new(), home_layouts: Default::default() }
+        Self { accent: "paper".into(), poster_size: 160, hide_spoilers: false, saved_views: Vec::new(), home_layouts: Default::default(), home_rows: Vec::new() }
     }
 }
 
@@ -379,7 +515,7 @@ impl Settings {
         };
         let client_id_saved = table.contains_key("client_id");
         match table.try_into() {
-            Ok(settings) => Some(Loaded { settings, client_id_saved }),
+            Ok(settings) => Some(Loaded { settings: Self::with_secrets(settings), client_id_saved }),
             Err(e) => {
                 tracing::warn!("ignoring unreadable {}: {e}", path.display());
                 None
@@ -408,39 +544,75 @@ impl Settings {
                 return None;
             }
         };
-        if let Some(store) = crate::platform::secrets() {
-            for key in SECRETS {
-                let value = store.get(key);
-                if key == "seerr.api_key" {
-                    settings.seerr.api_key = value.unwrap_or_default();
-                } else {
-                    *secret_mut(&mut settings, key) = value;
+        // The file never holds them here, whatever it says.
+        (settings.auth.token, settings.server.manual_token) = (None, None);
+        settings.seerr.api_key.clear();
+        Some(Loaded { settings: Self::with_secrets(settings), client_id_saved })
+    }
+
+    /// Fill in the secrets kept outside the file. One still in the file (from an older Patina, or
+    /// written while the store was locked) stands until the next save moves it.
+    fn with_secrets(mut settings: Settings) -> Settings {
+        if !crate::secrets::outside(&settings.app.credentials) {
+            return settings;
+        }
+        for key in SECRETS {
+            let value = match crate::secrets::get(key) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("could not read {key} from {}: {e:#}", crate::secrets::place(&settings.app.credentials));
+                    None
                 }
+            };
+            if key == "seerr.api_key" {
+                if settings.seerr.api_key.is_empty() {
+                    settings.seerr.api_key = value.unwrap_or_default();
+                }
+            } else {
+                let slot = secret_mut(&mut settings, key);
+                *slot = slot.take().or(value);
             }
         }
-        Some(Loaded { settings, client_id_saved })
+        settings
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
         *SETTINGS_CACHE.lock().unwrap() = None;
-        if !json_settings() {
-            return crate::storage::write(&config_file(), toml::to_string_pretty(self)?.as_bytes());
-        }
-        // Secrets go to the platform's store and never into the file.
         let mut file = self.clone();
-        if let Some(store) = crate::platform::secrets() {
+        // Secrets go to the credential store and stay out of the file.
+        if crate::secrets::outside(&self.app.credentials) {
             for key in SECRETS {
                 let value = if key == "seerr.api_key" {
                     Some(std::mem::take(&mut file.seerr.api_key)).filter(|k| !k.is_empty())
                 } else {
                     secret_mut(&mut file, key).take()
                 };
-                if store.get(key) != value {
-                    store.set(key, value.as_deref())?;
+                if let Err(e) = Self::store_secret(key, value.as_deref()) {
+                    if json_settings() {
+                        return Err(e);
+                    }
+                    // A locked keyring must not sign anyone out: the private file holds it instead.
+                    tracing::warn!("keeping {key} in the settings file: {e:#}");
+                    if key == "seerr.api_key" {
+                        file.seerr.api_key = value.unwrap_or_default();
+                    } else {
+                        *secret_mut(&mut file, key) = value;
+                    }
                 }
             }
         }
-        crate::storage::write(&config_file(), serde_json::to_string_pretty(&file)?.as_bytes())
+        let text = if json_settings() { serde_json::to_string_pretty(&file)? } else { toml::to_string_pretty(&file)? };
+        crate::storage::write(&config_file(), text.as_bytes())
+    }
+
+    fn store_secret(key: &str, value: Option<&str>) -> anyhow::Result<()> {
+        match crate::secrets::get(key) {
+            Ok(old) if old.as_deref() == value => Ok(()),
+            // An unreadable store: deleting nothing from it is fine, a new value has to go elsewhere.
+            Err(_) if value.is_none() => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => crate::secrets::set(key, value),
+        }
     }
 
     /// Hold an OS lock across the entire read–modify–write transaction.

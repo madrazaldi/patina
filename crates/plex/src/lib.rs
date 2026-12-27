@@ -26,7 +26,8 @@ pub use connect::{ConnectionCandidate, connect_resource};
 pub use error::{Error, Result};
 pub use models::*;
 pub use server::{
-    HistoryQuery, LibraryQuery, MetadataOptions, Notification, PlayQueueRequest, PlexServer,
+    ResponseCache,
+    HistoryQuery, LibraryQuery, MetadataOptions, Notification, PlayQueueRequest, PlexServer, Segment, Segments,
     TimelineState, TimelineUpdate, TranscodeOptions,
 };
 pub use tv::PlexTv;

@@ -68,6 +68,18 @@ impl Player {
                 self.save_tracks_later(later);
                 self.emit_queue();
             }
+            Internal::WaitOver { wait } if wait == self.wait => self.end_wait(true).await,
+            Internal::WaitOver { .. } => {}
+            Internal::Advice { uid, choice } => {
+                if self.cur.as_ref().is_some_and(|c| c.uid == uid)
+                    && let Some(choice) = choice
+                {
+                    self.tracker.advice = Some(choice.advice());
+                    let _ = self.mpv.show_text(&format!("Playback keeps stopping. Patina found something better: {}", choice.title), 6000).await;
+                    self.advice = Some(choice);
+                    self.tracker.publish(&self.app, true);
+                }
+            }
         }
     }
 
@@ -76,6 +88,29 @@ impl Player {
             Cmd::Queue(cmd) => {
                 if let Err(e) = self.on_queue_command(cmd).await {
                     self.app.error(format!("Could not change the queue: {e:#}"));
+                }
+            }
+            Cmd::Tune(Tune::Continue) => self.end_wait(true).await,
+            Cmd::Tune(Tune::DismissAdvice) => {
+                self.advice = None;
+                self.tracker.advice = None;
+            }
+            Cmd::Tune(Tune::AcceptAdvice) => {
+                if let (Some(choice), Some(c)) = (self.advice.take(), self.cur.as_ref()) {
+                    self.tracker.advice = None;
+                    play_from(self.app.clone(), choice.request(), c.time_ms);
+                }
+            }
+            Cmd::Tune(Tune::RememberSpeed) => {
+                let speed = self.mpv.get_property("speed").await.ok().and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let saved = match (&self.scope, &self.cur) {
+                    (Some(scope), Some(c)) => crate::prefs::remember_speed(scope, &c.item, speed),
+                    _ => Err(anyhow!("Nothing is playing")),
+                };
+                match saved {
+                    Ok(title) if (speed - 1.0).abs() < 0.001 => self.app.toast(format!("{title} plays at normal speed again")),
+                    Ok(title) => self.app.toast(format!("{title} will play at {speed}×")),
+                    Err(e) => self.app.error(format!("{e:#}")),
                 }
             }
             Cmd::Tune(cmd) => {
@@ -120,7 +155,7 @@ impl Player {
                 let Some(i) = self.index_of(uid) else { return Ok(()) };
                 self.mpv.playlist_remove(i).await?;
                 let e = self.entries.remove(i);
-                if let Some(s) = &e.transcode_session {
+                for s in &e.transcode_sessions {
                     reporter(&self.app).send(self.server.clone(), Op::StopTranscode(s.clone()));
                 }
                 if let (Some(queue), Some(item)) = (self.play_queue_id, e.item.play_queue_item_id) {

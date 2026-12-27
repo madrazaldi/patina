@@ -88,6 +88,47 @@ pub async fn probe(program: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("mpv").to_string())
 }
 
+/// The oldest mpv Patina can drive: `loadfile` takes an index from 0.38 on.
+pub const MIN_VERSION: Version = Version(0, 38, 0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub u32, pub u32, pub u32);
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// The release in mpv's version line ("mpv v0.39.0 Copyright …", "mpv 0.35.1", "mpv
+/// 0.38.0-412-gabc…"). `None` for builds that only name a commit or a date.
+pub fn parse_version(line: &str) -> Option<Version> {
+    let word = line.split_whitespace().nth(1)?;
+    let mut numbers = word.trim_start_matches('v').split(['-', '+']).next()?.split('.');
+    let mut next = || numbers.next()?.parse::<u32>().ok();
+    let version = Version(next()?, next()?, next().unwrap_or(0));
+    // Date-based builds ("2024.01.02") are not releases.
+    (version.0 < 1000).then_some(version)
+}
+
+/// One address that plays several files after the other as a single one, with one timeline to
+/// seek in (mpv's EDL). `secs` is each file's length; without it mpv finds out by itself.
+pub fn joined(files: &[(String, Option<f64>)]) -> String {
+    if let [(only, _)] = files {
+        return only.clone();
+    }
+    let parts: Vec<String> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (file, secs))| {
+            let length = secs.filter(|s| *s > 0.0).map(|s| format!(",length={s:.3}")).unwrap_or_default();
+            // Named, or the chapter list would show the address.
+            format!("{}{length},title={}", quote_option(file), quote_option(&format!("Part {}", i + 1)))
+        })
+        .collect();
+    format!("edl://{}", parts.join(";"))
+}
+
 /// Events from mpv.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -453,7 +494,7 @@ fn parse_event(v: &Value) -> Option<Event> {
 
 /// A new IPC address. Unix sockets live in a directory only this user can open, with short
 /// names, because macOS caps socket paths at 104 bytes and its temp dir is already long.
-fn socket_path() -> PathBuf {
+pub fn socket_path() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -561,6 +602,26 @@ mod tests {
     fn quotes_option_values_by_length() {
         assert_eq!(quote_option("a,b"), "%3%a,b");
         assert_eq!(quote_option("é"), "%2%é");
+    }
+
+    #[test]
+    fn reads_release_numbers_only() {
+        assert_eq!(parse_version("mpv v0.39.0 Copyright © 2000-2024"), Some(Version(0, 39, 0)));
+        assert_eq!(parse_version("mpv 0.35.1 Copyright"), Some(Version(0, 35, 1)));
+        assert_eq!(parse_version("mpv 0.38.0-412-gabcdef0 Copyright"), Some(Version(0, 38, 0)));
+        assert_eq!(parse_version("mpv v0.41 Copyright"), Some(Version(0, 41, 0)));
+        assert_eq!(parse_version("mpv git-2024-05-01-abcdef0"), None);
+        assert_eq!(parse_version("mpv 2024.05.01"), None);
+        assert_eq!(parse_version(""), None);
+        assert!(Version(0, 37, 9) < MIN_VERSION && Version(1, 0, 0) > MIN_VERSION);
+    }
+
+    #[test]
+    fn several_files_become_one_address() {
+        let one = [("http://h/a.mkv".to_string(), Some(6.0))];
+        assert_eq!(joined(&one), "http://h/a.mkv", "a single file is played as it is");
+        let two = [("/a;b.mkv".to_string(), Some(6.0)), ("/c.mkv".to_string(), None)];
+        assert_eq!(joined(&two), "edl://%8%/a;b.mkv,length=6.000,title=%6%Part 1;%6%/c.mkv,title=%6%Part 2");
     }
 
     #[test]

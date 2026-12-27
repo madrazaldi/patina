@@ -29,14 +29,14 @@ impl Player {
             opts.push(("force-media-title", item.full_title()));
         }
         if crate::platform::embedded() {
-            let hint = engine_hint(Some(&self.server), &item, media_index, self.kind == "audio", self.live, loaded.transcode_session.is_none());
+            let hint = engine_hint(Some(&self.server), &item, media_index, self.kind == "audio", self.live, loaded.transcode_sessions.is_empty(), &loaded.parts);
             opts.push((ENGINE_HINT, hint));
         }
         match index {
             Some(i) if i < self.entries.len() => self.mpv.loadfile_at(&loaded.url, i, &opts).await?,
             _ => self.mpv.loadfile(&loaded.url, "append", &opts).await?,
         };
-        let entry = Entry { uid: uid(&self.app), item, media_index, transcode_session: loaded.transcode_session };
+        let entry = Entry { uid: uid(&self.app), item, media_index, transcode_sessions: loaded.transcode_sessions };
         let uid = entry.uid;
         match index {
             Some(i) if i < self.entries.len() => self.entries.insert(i, entry),
@@ -97,7 +97,7 @@ impl Player {
             position_ms: c.time_ms,
             duration_ms: c.duration_ms,
             paused: c.paused,
-            transcoding: c.transcode_session.is_some(),
+            transcoding: !c.transcode_sessions.is_empty(),
             queue_len: len,
             queue_pos: pos,
             uid: c.uid,
@@ -185,6 +185,10 @@ impl Player {
                 }
                 "pause" => {
                     let paused = data.as_bool().unwrap_or(false);
+                    if !paused && self.tracker.pause.is_some() {
+                        // Someone pressed play: the wait is over.
+                        self.end_wait(false).await;
+                    }
                     if let Some(c) = self.cur.as_mut()
                         && paused != c.paused
                     {
@@ -213,7 +217,7 @@ impl Player {
                 "aid" | "sid" => {
                     if let Some(c) = self.cur.as_ref()
                         && self.settings.sync_streams
-                        && c.transcode_session.is_none()
+                        && c.transcode_sessions.is_empty()
                         && Instant::now() > c.applying_until
                     {
                         sync_stream_choice(&self.app, &self.server, &self.mpv, c, &name, &data).await;
@@ -247,9 +251,11 @@ impl Player {
                     // Playback moved on to something else that works.
                     failure::clear(&self.app);
                 }
+                self.apply_speed().await;
+                self.wait_before_playing().await;
                 if let Some(c) = self.cur.as_mut() {
                     c.loaded = true;
-                    if self.settings.sync_streams && c.transcode_session.is_none() {
+                    if self.settings.sync_streams && c.transcode_sessions.is_empty() {
                         if c.detail_pending {
                             c.streams_pending = true;
                         } else {
@@ -265,6 +271,7 @@ impl Player {
                 let other = matches!((playlist_entry_id, self.cur.as_ref().and_then(|c| c.mpv_id)), (Some(e), Some(c)) if e != c);
                 if !other && let Some(mut c) = self.cur.take() {
                     let completed = reason == "eof";
+                    self.flowed = completed;
                     c.reached_end |= completed;
                     if completed && !self.has_next_after(c.uid) && controls::repeat(&self.app) == controls::Repeat::Off {
                         self.finished_queue = true;
@@ -353,7 +360,7 @@ impl Player {
         }
         let Some(index) = uid.and_then(|u| self.index_of(u)) else { return };
         let e = &self.entries[index];
-        let mut c = begin(&e.item, e.uid, e.media_index, e.transcode_session.clone());
+        let mut c = begin(&e.item, e.uid, e.media_index, e.transcode_sessions.clone());
         c.mpv_id = self.mpv.get_property(&format!("playlist/{pos}/id")).await.ok().and_then(|v| v.as_i64());
         if c.detail_pending {
             // Queue entries lack markers and sometimes streams; fetch the full item without holding up playback.
@@ -395,6 +402,9 @@ impl Player {
             }
         }
         let Some(c) = self.cur.as_mut() else { return };
+        if (t - c.time_ms).abs() > 5000 {
+            self.tracker.unsettle();
+        }
         c.time_ms = t;
         let in_credits = c
             .item
@@ -427,7 +437,7 @@ impl Player {
         if self.reports() {
             self.report(c, if c.paused { TimelineState::Paused } else { TimelineState::Playing });
         }
-        if let Some(session) = &c.transcode_session {
+        for session in &c.transcode_sessions {
             reporter(&self.app).send(self.server.clone(), Op::PingTranscode(session.clone()));
         }
         self.persist_queue().await;
@@ -441,11 +451,15 @@ impl Player {
         let progress = if c.duration_ms > 0 { c.time_ms as f64 / c.duration_ms as f64 } else { 0.0 };
         let watched = completed || c.reached_end || progress >= self.settings.watched_threshold;
         let time_ms = if watched && c.duration_ms > 0 { c.duration_ms } else { c.time_ms };
-        if let Some(op) = timeline_at(c, TimelineState::Stopped, time_ms) {
-            reporter(&self.app).send(self.server.clone(), op);
-        }
-        if watched && let Some(rk) = c.item.rating_key.as_deref() {
-            reporter(&self.app).send(self.server.clone(), Op::Scrobble { rating_key: rk.to_string() });
+        if let Some(update) = timeline_at(c, TimelineState::Stopped, time_ms) {
+            // On disk before it is sent: an outage, a crash or quitting can't lose it.
+            let receipt = self.scope.as_ref().and_then(|scope| {
+                crate::offline::record_online(scope, &c.item, c.time_ms, c.duration_ms, watched).unwrap_or_else(|e| {
+                    tracing::warn!("could not save the watch before reporting it: {e:#}");
+                    None
+                })
+            });
+            reporter(&self.app).send(self.server.clone(), Op::Final { update, watched, receipt });
         }
         if let (Some(scope), Some(rk)) = (&self.scope, c.item.rating_key.as_deref()) {
             let saved = if watched { recovery::clear_checkpoint(scope, rk) } else { recovery::save_checkpoint(scope, rk, c.time_ms, c.duration_ms) };
@@ -531,6 +545,87 @@ impl Player {
         }
         self.publish();
         self.tracker.publish(&self.app, true);
+    }
+
+    /// Start a show at the speed its rules name, and go back to normal after one that had its own.
+    async fn apply_speed(&mut self) {
+        let wanted = self.cur.as_ref().and_then(|c| crate::prefs::speed_for(self.scope.as_ref(), &c.item));
+        if wanted.is_some() || self.ruled_speed {
+            let _ = self.mpv.set_property("speed", wanted.unwrap_or(1.0)).await;
+        }
+        self.ruled_speed = wanted.is_some();
+    }
+
+    /// Hold the next episode for a countdown, or for an intermission after several in a row.
+    async fn wait_before_playing(&mut self) {
+        let flowed = std::mem::take(&mut self.flowed);
+        let settings = self.app.settings().player;
+        let Some(c) = self.cur.as_ref().filter(|c| c.item.kind() == "episode" && !self.live) else { return };
+        if !flowed {
+            self.in_a_row = 0;
+            return;
+        }
+        self.in_a_row += 1;
+        let title = c.item.full_title();
+        let intermission = settings.intermission_every > 0 && self.in_a_row >= settings.intermission_every;
+        let seconds = if intermission { settings.intermission_minutes * 60 } else { settings.up_next_seconds };
+        if !intermission && seconds == 0 {
+            return;
+        }
+        self.wait += 1;
+        let _ = self.mpv.set_pause(true).await;
+        if intermission {
+            self.in_a_row = 0;
+        }
+        let until = (seconds > 0).then(|| controls::now_ms() + i64::from(seconds) * 1000);
+        let text = match (intermission, seconds) {
+            (true, 0) => format!("Intermission. Press play for {title}"),
+            (true, s) => format!("Intermission: {title} starts in {} min", s / 60),
+            (false, s) => format!("{title} starts in {s} s. Press play to start now"),
+        };
+        let _ = self.mpv.show_text(&text, if seconds == 0 { 60_000 } else { (seconds * 1000).min(60_000) }).await;
+        self.tracker.pause = Some(controls::Pause { kind: if intermission { "intermission" } else { "upNext" }.into(), title, until_ms: until });
+        self.tracker.publish(&self.app, true);
+        if seconds > 0 {
+            let (tx, wait) = (self.internal.clone(), self.wait);
+            self.app.runtime().spawn(async move {
+                tokio::time::sleep(Duration::from_secs(seconds.into())).await;
+                let _ = tx.send(Internal::WaitOver { wait });
+            });
+        }
+    }
+
+    /// The wait before an episode ended; `play` unless mpv is already playing.
+    pub(super) async fn end_wait(&mut self, play: bool) {
+        if self.tracker.pause.take().is_none() {
+            return;
+        }
+        self.wait += 1;
+        if play {
+            let _ = self.mpv.set_pause(false).await;
+        }
+        let _ = self.mpv.show_text("", 1).await;
+        self.tracker.publish(&self.app, true);
+    }
+
+    /// When this copy keeps stopping to buffer, remember that and look for a better one.
+    pub(super) fn look_for_better(&mut self) {
+        if !self.tracker.struggling() || self.live || self.kind != "video" {
+            return;
+        }
+        let Some(c) = self.cur.as_ref() else { return };
+        let current = crate::recommend::Playing {
+            server: self.scope.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
+            media_index: c.media_index,
+            quality: self.quality,
+        };
+        let suggest = self.app.settings().player.suggest_on_buffering;
+        let (app, item, tx, uid) = (self.app.clone(), c.item.clone(), self.internal.clone(), c.uid);
+        self.app.runtime().spawn(async move {
+            crate::recommend::note_stall(&app, &item, &current);
+            let choice = if suggest { crate::recommend::instead_of(&app, &item, &current).await } else { None };
+            let _ = tx.send(Internal::Advice { uid, choice });
+        });
     }
 
     /// Big and endless queues (radio) arrive in windows; fetch what follows.
