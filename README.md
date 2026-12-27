@@ -382,7 +382,7 @@ Debug builds of the desktop app (`cargo run -p patina-desktop`) also accept `PAT
 
 ## Releasing
 
-CI (`.github/workflows/ci.yml`) runs clippy and the tests of the Rust crates (the desktop app included) on Linux, macOS and Windows, and the mpv playback tests on Linux, for every push to `main` and every pull request. It also checks the oldest supported Rust, compares the desktop app's pages with `crates/desktop/tests/screens`, runs the library benchmark with limits, builds unsigned installers, and builds and tests the iOS app. **CI OK** needs all of it.
+CI (`.github/workflows/ci.yml`) runs clippy and the tests of the Rust crates (the desktop app included) on Linux and macOS, and the mpv playback tests on Linux, for every push to `main` and every pull request. It also checks the oldest supported Rust, compares the desktop app's pages with `crates/desktop/tests/screens`, runs the library benchmark with limits, builds unsigned installers, and builds and tests the iOS app. **CI OK** needs all of it.
 
 To cut a release from a clean `main`:
 
