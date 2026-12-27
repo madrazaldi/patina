@@ -34,14 +34,14 @@ Download the latest build from [Releases](https://github.com/madrazaldi/patina/r
 
 | Platform | Desktop app | Terminal client |
 |---|---|---|
-| macOS (Apple silicon; Intel: terminal client only) | `patina-v<version>-aarch64-apple-darwin.tar.gz` | `patina-tui-v<version>-aarch64-apple-darwin.tar.gz` (Intel: `x86_64-apple-darwin`) |
-| Linux x86_64 | `patina-v<version>-x86_64-unknown-linux-gnu.tar.gz` | `patina-tui-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 | `patina-v<version>-aarch64-unknown-linux-gnu.tar.gz` | `patina-tui-v<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `patina-v<version>-x86_64-pc-windows-msvc.zip` | `patina-tui-v<version>-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple silicon; Intel: terminal client only) | `Patina-<version>-arm64.dmg`, or `patina-v<version>-aarch64-apple-darwin.tar.gz` | `patina-tui-v<version>-aarch64-apple-darwin.tar.gz` (Intel: `x86_64-apple-darwin`) |
+| Linux x86_64 | `.deb` or `.rpm`, or `patina-v<version>-x86_64-unknown-linux-gnu.tar.gz` | `patina-tui-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 | `.deb` or `.rpm`, or `patina-v<version>-aarch64-unknown-linux-gnu.tar.gz` | `patina-tui-v<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x64 | `Patina-<version>-x86_64-setup.exe`, or `patina-v<version>-x86_64-pc-windows-msvc.zip` | `patina-tui-v<version>-x86_64-pc-windows-msvc.zip` |
 
-Install [mpv](https://mpv.io/installation/) too (0.38 or later): Patina plays everything in it.
+Install [mpv](https://mpv.io/installation/) too (0.38 or later): Patina plays everything in it. The setup guide checks it on the first start and says what to install; **Diagnostics** (or `patina-tui doctor`) does so later.
 
-The macOS builds are not notarized, so Gatekeeper blocks them the first time. Run `xattr -d com.apple.quarantine patina` (or `patina-tui`) on the binary, or open it from Finder with right-click → Open.
+A build without an Apple certificate (see [Signing](#signing)) is not notarized, so Gatekeeper blocks it the first time. The archives never are. Run `xattr -d com.apple.quarantine patina` (or `patina-tui`) on the binary, or open it from Finder with right-click → Open.
 
 To build from source instead, see [Build & run](#build--run).
 
@@ -72,13 +72,20 @@ The desktop app and the terminal client have the same features; the terminal cli
 - **Undo:** marking watched or unwatched (a single item, a whole show or season, or a selection), removing an entry from a playlist (it goes back to its original position), clearing progress and removing an item from Continue Watching show a toast with **Undo**; **Cmd/Ctrl+Z** undoes the latest one anywhere except in a text field or a dialog (`I` or `Ctrl-Z` in the terminal client). The last 25 actions are remembered for the current account and server only, and dropped when you switch either. Undo restores watch counts, resume positions and playlist order, not just the visible state.
 - **Playlists** (create, add, remove, reorder by dragging, rename, clear, delete; playlists of any length are read in pages, up to 100,000 entries, and a cut-off is shown) and your plex.tv **Watchlist**. Watchlist items link to the copy on your server when there is one. Availability is checked a few titles at a time, rechecked when the library changes, and a failed check is reported with a Retry instead of showing the title as missing.
 - **Requests with Seerr** (desktop app): connect a [Seerr](https://github.com/seerr-team/seerr), Overseerr or Jellyseerr server in **Settings → Seerr**, with an API key or by signing in with your Plex account. A **Requests** page lists trending, popular and upcoming titles and your requests (everyone's, if you may manage them). Search adds titles the server doesn't have. Request a movie or chosen seasons of a show, in 4K too when Seerr has a 4K server, and pick the Radarr/Sonarr server, quality profile and folder if your Seerr account allows it. Approve, decline, retry or delete requests, and open a title's copy on the server once it arrives.
-- **Downloads:** download a movie, episode, season, show, album or artist for offline playback. Downloads play in mpv even when the server can't be reached. Pause and resume in either client; interrupted transfers retry and resume after restart when the server supplies a file validator and supports byte ranges (otherwise they safely restart). Patina checks free space before transferring. Offline resume points are saved locally; watch progress syncs on reconnect to the original account/server, with newer server watch activity taking precedence. Older downloads without an account identity retain local resume points but do not sync automatically.
+- **All servers together:** **All servers** shows one Continue Watching, one Recently Added and new episodes for every server of the account, **All movies** and **All shows** are one library with copies of a title collapsed, and **Where to watch** says which servers have what is on your watchlist. **Servers** shows whether each is reachable, its latency and speed, and sets which ones take part and which you prefer. **Show every server on Home** in Settings puts the merged rows on Home.
+- **The right copy:** **Play recommended version** compares every copy on every server with your connection (measured, local or remote), your resolution, HDR, audio and subtitle preferences, and whether it plays directly. **Versions on all servers…** lists them best first, each with the reasons, and plays or downloads any of them. Turn on **Play the recommended version** to always start that one. When playback keeps stopping to buffer, Patina suggests a lighter copy.
+- **Discover:** **Tonight** suggests something for the time you have, themed movie nights and titles like the ones you finish; **Unfinished shows** and a random unwatched episode; a **Calendar** of upcoming releases. **Not interested** leaves a title out. A saved view can be a row on Home. Suggestions are worked out on your device from your own history.
+- **Statistics:** hours by day, month and year, a heatmap, most watched movies, shows and genres, completion, rewatches and a year in review.
+- **Downloads:** choose the version and quality (converted by the server when it isn't the original), fetch subtitle files too, download only on Wi-Fi or at certain hours, and limit the speed. **Storage** shows what takes up space by show, server and account. Without a connection, **Browse the saved library** opens what you looked at before, and **Watch progress to sync** lists what a server hasn't been told yet, with a retry. More: download a movie, episode, season, show, album or artist for offline playback. Downloads play in mpv even when the server can't be reached. Pause and resume in either client; interrupted transfers retry and resume after restart when the server supplies a file validator and supports byte ranges (otherwise they safely restart). Patina checks free space before transferring. Offline resume points are saved locally; watch progress syncs on reconnect to the original account/server, with newer server watch activity taking precedence. Older downloads without an account identity retain local resume points but do not sync automatically.
 - **Live TV & DVR** (with a tuner): a channel guide with what's on now and next, watching channels, recording programs, and managing upcoming recordings and recording rules.
 - **Activity:** live sessions (with transcode details and the option to stop a stream), watch history, and background tasks and transcoder sessions.
 - **Server tools (owners only):** scan (and cancel scans), refresh, analyze or empty the trash per library, and add, edit or delete libraries and their settings. Also bandwidth and play statistics, database maintenance, scheduled tasks you can run now or switch off (with the maintenance window), updates, CPU and memory stats, downloading logs and database backups, a searchable editor for all server settings grouped like Plex groups them, and lists of accounts, friends and devices.
 
 ### Playback in mpv
 
+- **Inside Patina's window (optional, desktop):** turn on **Play inside Patina's window** in Settings to play with mpv's library, libmpv (0.38 or later; on Windows and in unusual places set `PATINA_LIBMPV` to its file). Playback goes on while you browse, in a mini player or an always-on-top picture-in-picture window, with preview pictures on the seek bar, tracks, timing and size in the player panel, and a statistics overlay. It draws in software at up to 1440p and without HDR; mpv's own window stays the better choice for 4K and HDR, and the default.
+- **A film in several files** plays, seeks and downloads as one.
+- **Subtitle style and timing**, **audio timing**, a **speed per show**, a **countdown** before the next episode and **intermissions** after a number of them are in Settings and the player panel.
 - Items are played as a Plex play queue. Next episodes are queued automatically, and mpv's own next/previous keys work.
 - The queue can be edited while it plays: **Play next** and **Add to queue** from any item, and reorder, remove, jump or shuffle in the queue panel. Artists, albums and tracks can start a **radio** station.
 - Near the end of an episode (or in its closing credits) the app shows **Up next**, with **Play now** and **Stop after this**.
@@ -97,7 +104,7 @@ The desktop app and the terminal client have the same features; the terminal cli
 
 ## Requirements
 
-- Rust 1.85+ (edition 2024). On Linux the desktop app also needs the GPUI system libraries (Debian/Ubuntu: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1`)
+- Rust 1.95+ (`rust-version` in `Cargo.toml`, checked in CI). On Linux the desktop app also needs the GPUI system libraries (Debian/Ubuntu: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1`)
 - mpv 0.38+ on `PATH` (or installed with Homebrew or as `/Applications/mpv.app`), or set its path in **Settings → Player**
 
 ## Build & run
@@ -117,9 +124,19 @@ cargo run -p patina-tui -- libraries     # a CLI subcommand
 cargo install --path crates/tui          # installs `patina-tui` into ~/.cargo/bin
 ```
 
-Settings are stored in `~/.config/patina/config.toml` (or `$XDG_CONFIG_HOME/patina`; Windows: the platform config dir). Both front ends use this file, so signing in once signs in both, and settings changed in one show up in the other. Cross-process locks and atomic replacement protect settings, download state and offline progress; one process owns the download worker at a time. The file holds your auth token, so it is written with mode 0600. Downloads are listed in `downloads.json` next to it and show up in both front ends. Artwork is cached in the platform cache directory.
+Settings are stored in `~/.config/patina/config.toml` (or `$XDG_CONFIG_HOME/patina`; Windows: the platform config dir). Both front ends use this file, so signing in once signs in both, and settings changed in one show up in the other. Cross-process locks and atomic replacement protect settings, download state and offline progress; one process owns the download worker at a time. Your sign-in tokens are kept in the system's credential store (Keychain, Windows Credential Manager, GNOME Keyring or KWallet); see [Sign-in tokens](#sign-in-tokens). Files from an older version are upgraded in place, after a backup in `backup-v<n>`. Downloads are listed in `downloads.json` next to it and show up in both front ends. Artwork is cached in the platform cache directory.
 
 Logging: `PATINA_LOG=debug cargo run -p patina-desktop` (the desktop app logs to stderr). The terminal client logs to `patina-tui.log` in the platform data directory, never to the terminal, and reads the same `PATINA_LOG`.
+
+### Sign-in tokens
+
+On a machine without a credential store, such as a server you reach over SSH, the tokens stay in `config.toml`, which only you can read (mode 0600). To choose that yourself, set **Keep sign-in tokens in** to **The settings file**, or `PATINA_SECRETS=file` for one run. Choosing the store again moves them back. Signing out removes them from both.
+
+### When something is wrong
+
+`patina-tui doctor` (or **Diagnostics** in the desktop app) checks mpv and its version, the folders, the credential store, plex.tv and every server, and says what to do. `--report` saves a report to attach to an issue: tokens, addresses, names and titles are left out. `--json` prints the checks. Its exit code is 1 when something is broken.
+
+Patina looks for a new version once a day (**Look for updates** turns it off) and tells you; it never installs one by itself.
 
 ## Terminal client (patina-tui)
 
@@ -182,7 +199,7 @@ When the server can't be reached, `d` browses and plays your downloads offline.
 | `Q` | Play queue: jump, remove, `J`/`K` reorder, `z` shuffle |
 | `E` | Stop after this (when Up next shows, `>` plays it now) |
 | `Y` | Lyrics of the playing track (`Enter` seeks to a line) |
-| `V` | Player panel: chapters (`Enter` jumps), buffering, decoder, dropped frames, connection. After a failed play, the retry / other version / lower quality options |
+| `V` | Player panel (`o`: tracks, timing, subtitle size, speed and statistics; `S`: mpv's own statistics; `c`: go on now, or take the suggested version): chapters (`Enter` jumps), buffering, decoder, dropped frames, connection. After a failed play, the retry / other version / lower quality options |
 | `9` / `0` | Volume down / up 5% |
 | `M` | Mute / unmute |
 | `{` / `}` | Playback speed down / up 0.25x |
@@ -227,7 +244,7 @@ When the server can't be reached, `d` browses and plays your downloads offline.
 | `A` | Jump to a letter (library sorted by title) |
 | `t` | Switch type: shows / seasons / episodes… |
 | `v` | Library views: recommended, collections, folders… |
-| `W` | Saved views of this library: apply one, save the current sort and filters, `x` deletes |
+| `W` | Saved views of this library: apply one, save the current sort and filters, `H` shows it on Home, `x` deletes |
 | `H` | Hide / show watched |
 | **Other** | |
 | `i` | Toggle details panel |
@@ -260,7 +277,7 @@ patina-tui recent [-n N]            recently added
 patina-tui sessions                 who is streaming now
 patina-tui history [-n N]
 patina-tui playlists [id]           playlists, or a playlist's items
-patina-tui play <key> [--from-start] [--shuffle] [--quality original|1080p|…]
+patina-tui play <key> [--from-start] [--shuffle] [--quality original|1080p|…] [--recommended]
                                     plays items and containers in mpv
 patina-tui resume                   play the queue that was playing when Patina last stopped
 patina-tui watchlist [add|remove <key>]
@@ -269,6 +286,11 @@ patina-tui mark watched|unwatched <key>
 patina-tui rate <key> [0-10]        omit the rating to clear it
 patina-tui scan [section] [--force]
 patina-tui downloads                downloaded items
+patina-tui downloads add <key> [--quality Q] [--version N]
+patina-tui downloads sync [--retry] watch progress that waits for a server
+patina-tui show [screen]            tonight, stats, everywhere, calendar, storage, …; without a name, list them
+patina-tui doctor [--report] [--json]
+                                    check mpv, folders, credentials and connections
 patina-tui downloads policy         smart download policies, the budget and what they use
 patina-tui downloads policy set <key> [--keep N] [--keep-watched]
                                     keep the next N unwatched of a show, season or playlist
@@ -298,6 +320,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Optional: real mpv checks (also require ffmpeg and python3): resume/completion, slow or failing
 # progress reports, failure recovery, controls and the saved queue
 cargo test -p patina-core --test reliability -- --ignored --test-threads=1 mpv_
+# The desktop app's pages against their references (Linux; Xvfb, ffmpeg and a Vulkan driver)
+cargo build -p patina-desktop && python3 tools/visual.py
+# Libraries of 10,000 and 100,000 titles
+cargo bench -p patina-core --bench library
 ```
 
 `crates/core/tests/servers.rs` starts three mock servers and checks that a search across them groups titles with each server's quality and keeps going when one is slow, that watch state, playlist and resume-point changes land on (and are undone on) the right server, and that undo history is dropped on a server change. The Rust integration tests start `tools/mock_pms.py` on an ephemeral localhost port and uses a temporary config and download directory. It interrupts a transfer, pauses/resumes it, restarts the client process, and checks account-scoped offline progress replay. No real Plex server or user sign-in is used.
@@ -356,7 +382,7 @@ Debug builds of the desktop app (`cargo run -p patina-desktop`) also accept `PAT
 
 ## Releasing
 
-CI (`.github/workflows/ci.yml`) runs clippy and the tests of the Rust crates (the desktop app included) on Linux, macOS and Windows, and the mpv playback tests on Linux, for every push to `main` and every pull request.
+CI (`.github/workflows/ci.yml`) runs clippy and the tests of the Rust crates (the desktop app included) on Linux, macOS and Windows, and the mpv playback tests on Linux, for every push to `main` and every pull request. It also checks the oldest supported Rust, compares the desktop app's pages with `crates/desktop/tests/screens`, runs the library benchmark with limits, builds unsigned installers, and builds and tests the iOS app. **CI OK** needs all of it.
 
 To cut a release from a clean `main`:
 
@@ -366,6 +392,22 @@ git push origin main v0.2.0
 ```
 
 The tag starts `.github/workflows/release.yml`, which builds the desktop app `patina` as a plain binary archive (macOS arm64, Linux x86_64 and arm64, Windows) and `patina-tui` (five targets) into a draft GitHub release with generated notes and `SHA256SUMS`. A tag with a suffix such as `v0.2.0-rc.1` becomes a pre-release. Review the draft and publish it.
+
+### Signing
+
+The release workflow signs when these repository secrets exist, and builds unsigned installers without them:
+
+| Secret | What it is |
+|---|---|
+| `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD` | A "Developer ID Application" certificate exported as `.p12`, in base64, and its password |
+| `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID`, `MACOS_NOTARY_PASSWORD` | The Apple ID, team id and app-specific password for notarization |
+| `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | A code-signing certificate as `.pfx`, in base64, and its password |
+
+To package by hand: `tools/package/linux.sh`, `macos.sh` or `windows.ps1`, each with `<binary> <version> <out dir>`.
+
+## Accessibility and iOS
+
+What works with a keyboard, a screen reader, higher contrast needs and reduced motion is in [docs/accessibility.md](docs/accessibility.md). What the iPhone and iPad app has of all this is in [docs/ios-parity.md](docs/ios-parity.md).
 
 ## License
 
