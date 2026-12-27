@@ -32,7 +32,7 @@ enum Mode {
 
 pub struct Gate {
     mode: Mode,
-    player_check:Option<bool>,
+    player_check: Option<bool>,
     busy: bool,
     error: Option<String>,
     login: Entity<InputState>,
@@ -64,12 +64,16 @@ impl Gate {
                 _ => {}
             }));
         }
-        let app=core(cx);
-        cx.spawn(async move|this,cx|{
-            let ready=bg(async move {patina_core::ops::setup::probe_mpv(&app).await.is_ok()}).await;
-            let _=this.update(cx,|v,cx|{v.player_check=Some(ready);cx.notify();});
-        }).detach();
-        Self { player_check:None,mode: Mode::Choose, busy: false, error: None, login, password, code, url, token, offline: None, _subs: subs }
+        let app = core(cx);
+        cx.spawn(async move |this, cx| {
+            let ready = bg(async move { patina_core::ops::setup::probe_mpv(&app).await.is_ok() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.player_check = Some(ready);
+                cx.notify();
+            });
+        })
+        .detach();
+        Self { player_check: None, mode: Mode::Choose, busy: false, error: None, login, password, code, url, token, offline: None, _subs: subs }
     }
 
     fn start_pin(&mut self, strong: bool, cx: &mut Context<Self>) {
@@ -259,9 +263,15 @@ impl Gate {
                 Mode::Choose => {
                     out.push(text("1. Check your player   ·   2. Sign in   ·   3. Choose your server".into()));
                     match self.player_check {
-                        Some(false)=>out.push(Button::new("install-mpv").outline().label("Install mpv 0.38 or newer").on_click(|_,_,cx|cx.open_url("https://mpv.io/installation/")).into_any_element()),
-                        Some(true)=>out.push(text("mpv is ready. Sign in to continue.".into())),
-                        None=>out.push(text("Checking mpv…".into())),
+                        Some(false) => out.push(
+                            Button::new("install-mpv")
+                                .outline()
+                                .label("Install mpv 0.38 or newer")
+                                .on_click(|_, _, cx| cx.open_url("https://mpv.io/installation/"))
+                                .into_any_element(),
+                        ),
+                        Some(true) => out.push(text("mpv is ready. Sign in to continue.".into())),
+                        None => out.push(text("Checking mpv…".into())),
                     }
                     out.push(
                         v_flex()

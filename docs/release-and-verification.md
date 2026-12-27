@@ -19,7 +19,7 @@ Without APPLE_P12 the workflow explicitly warns and produces an ad-hoc signed, u
 
 ## Test matrix
 
-- Run `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`. Rust 1.92 is the declared workspace floor. CI also checks the workspace on that toolchain.
+- Run `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`. Rust 1.93 is the declared workspace floor. CI also checks the workspace on that toolchain.
 - Run `cargo test -p patina-core --test reliability -- --ignored --test-threads=1 mpv_` with mpv and ffmpeg. The split-title test starts playback beyond the first segment.
 - Run `cargo test -p patina-mpv renders_clip -- --ignored` with libmpv 2 and ffmpeg. This test checks decoded pixels without a GUI.
 - Run `cargo test -p patina-core --test catalogue -- --ignored --nocapture` to time grouping two server copies of 10,000, 50,000 and 100,000 titles.

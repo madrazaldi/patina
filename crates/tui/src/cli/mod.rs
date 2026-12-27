@@ -377,7 +377,7 @@ pub async fn run(command: Command) -> Result<()> {
                 fastrand::shuffle(&mut page.results.groups);
             }
             if which == Feed::Library && !page.results.groups.is_empty() {
-                unified::cache(&core, &page.results.groups, false)?;
+                unified::cache(&page)?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&page)?);

@@ -103,7 +103,7 @@ The desktop app and the terminal client have the same features; the terminal cli
 
 ## Requirements
 
-- Rust 1.92+ (edition 2024). On Linux the desktop app also needs the GPUI system libraries (Debian/Ubuntu: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1`)
+- Rust 1.93+ (edition 2024). On Linux the desktop app also needs the GPUI system libraries (Debian/Ubuntu: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1`)
 - mpv 0.38+ on `PATH` (or installed with Homebrew or as `/Applications/mpv.app`), or set its path in **Settings → Player**
 
 ## Build & run

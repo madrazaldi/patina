@@ -24,6 +24,8 @@ pub enum Feed {
 
 #[derive(Serialize)]
 pub struct Page {
+    #[serde(skip)]
+    account: String,
     pub results: Results,
     pub latency_ms: BTreeMap<String, u128>,
     pub routes: BTreeMap<String, String>,
@@ -131,7 +133,7 @@ pub async fn page(app: &AppState, feed: Feed, start: u32, limit: u32) -> Result<
         }
         .then_with(|| a.key.cmp(&b.key))
     });
-    Ok(Page { results, latency_ms, routes })
+    Ok(Page { account: scope.account, results, latency_ms, routes })
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -145,19 +147,21 @@ fn cache_path(app: &AppState) -> Result<std::path::PathBuf> {
     let s = app.settings();
     let account = s.auth.account_id.context("No saved account")?;
     ensure!(s.auth.token.is_some() || s.server.manual_token.is_some(), "Sign in before browsing cached titles");
-    Ok(config::cache_dir().join(format!("catalogue-{}.json", offline::digest(&account))))
+    Ok(catalogue_path(&account))
+}
+
+fn catalogue_path(account: &str) -> std::path::PathBuf {
+    config::cache_dir().join(format!("catalogue-{}.json", offline::digest(account)))
 }
 pub fn cached(app: &AppState) -> Result<Catalogue> {
     storage::read_json(&cache_path(app)?)
 }
-pub fn cache(app: &AppState, groups: &[Group], reset: bool) -> Result<()> {
-    let path = cache_path(app)?;
+pub fn cache(page: &Page) -> Result<()> {
+    // Keep a late response bound to the account that started the request.
+    let path = catalogue_path(&page.account);
     storage::update_json::<Catalogue, _>(&path, |c| {
-        if reset {
-            c.entries.clear();
-        }
         c.schema = 1;
-        for g in groups {
+        for g in &page.results.groups {
             c.entries.insert(
                 g.key.clone(),
                 format!(

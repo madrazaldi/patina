@@ -60,12 +60,16 @@ pub fn summarize(items: &[Metadata], year: Option<i32>) -> Summary {
 }
 
 pub async fn history(app: &AppState, year: Option<i32>) -> Result<Summary> {
+    history_page_range(app, year, 100_000).await
+}
+
+async fn history_page_range(app: &AppState, year: Option<i32>, limit: u32) -> Result<Summary> {
     let session = app.session().context("Sign in first")?;
     // Plex server owners have the local history account 1.
     let account_id = if session.owned { 1 } else { session.user.as_ref().and_then(|u| u.id).context("No personal history identity")? };
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    for start in (0..100_000).step_by(200) {
+    for start in (0..limit).step_by(200) {
         let mc = session.server.history(&HistoryQuery { account_id: Some(account_id), start, size: 200, ..Default::default() }).await?;
         let more = mc.has_more() || mc.metadata.len() == 200;
         let before = items.len();
@@ -91,7 +95,7 @@ pub fn ranked(map: &BTreeMap<String, usize>) -> Vec<(&str, usize)> {
 pub async fn tonight(app: &AppState, minutes: u32, theme: Option<String>) -> Result<Vec<Metadata>> {
     let mut genres = theme.into_iter().collect::<Vec<_>>();
     if genres.is_empty()
-        && let Ok(s) = history(app, None).await
+        && let Ok(s) = history_page_range(app, None, 200).await
     {
         genres = ranked(&s.genres).into_iter().take(3).map(|(k, _)| k.to_owned()).collect();
     }

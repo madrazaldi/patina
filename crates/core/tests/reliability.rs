@@ -853,10 +853,17 @@ fn mpv_split_title_seeks_across_boundary() {
         })
         .collect();
     let output = Command::new("mpv")
-        .args(["--no-config", "--vo=null", "--ao=null", "--start=3", "--frames=1", "--term-playing-msg=length=${duration}"])
+        .args([
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--start=3",
+            "--frames=1",
+            "--term-playing-msg=length=${=duration} position=${=time-pos}",
+        ])
         .arg(patina_core::player::join_parts(&paths))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success() && stdout.contains("length=4"), "{stdout}");
+    assert!(output.status.success() && stdout.contains("length=4") && stdout.contains("position=3"), "{stdout}");
 }

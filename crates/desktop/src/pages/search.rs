@@ -2,7 +2,7 @@
 //! of the account), plus titles to request through Seerr when it is set up.
 
 use crate::prelude::*;
-use patina_core::ops::unified::{self,Feed};
+use patina_core::ops::unified::{self, Feed};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ pub struct Search {
     asked: Asked,
     feed: Feed,
     offset: u32,
-    latency: std::collections::BTreeMap<String,u128>,
+    latency: std::collections::BTreeMap<String, u128>,
     feed_error: Option<String>,
     retry: u64,
     results: Option<(String, Result<Vec<Hub>, String>)>,
@@ -53,7 +53,19 @@ impl Search {
             this.update(cx);
             cx.notify();
         })];
-        let mut this = Self { feed:Feed::Library,offset:0,latency:Default::default(),feed_error:None,asked: Asked::default(), retry: 0, results: None, everywhere: None, requestable: None, generation: 0, _subs: subs };
+        let mut this = Self {
+            feed: Feed::Library,
+            offset: 0,
+            latency: Default::default(),
+            feed_error: None,
+            asked: Asked::default(),
+            retry: 0,
+            results: None,
+            everywhere: None,
+            requestable: None,
+            generation: 0,
+            _subs: subs,
+        };
         this.asked.query = "\0".into();
         this.update(cx);
         this
@@ -84,31 +96,37 @@ impl Search {
         let mine = self.generation;
         let q = asked.query.clone();
         self.latency.clear();
-        self.feed_error=None;
+        self.feed_error = None;
         if q.is_empty() && asked.all {
-            self.results=None;
-            self.requestable=None;
-            self.everywhere=None;
-            let (feed,start)=(self.feed,self.offset);
-            let app=core(cx);
-            cx.spawn(async move|this,cx|{
-                let result=bg(async move{
-                    let p=unified::page(&app,feed,start,30).await?;
-                    if feed==Feed::Library { let _=unified::cache(&app,&p.results.groups,false); }
-                    Ok::<_,anyhow::Error>(p)
-                }).await;
-                let _=this.update(cx,|page,cx|{
-                    if page.generation!=mine{return;}
+            self.results = None;
+            self.requestable = None;
+            self.everywhere = None;
+            let (feed, start) = (self.feed, self.offset);
+            let app = core(cx);
+            cx.spawn(async move |this, cx| {
+                let result = bg(async move {
+                    let p = unified::page(&app, feed, start, 30).await?;
+                    if feed == Feed::Library {
+                        let _ = unified::cache(&p);
+                    }
+                    Ok::<_, anyhow::Error>(p)
+                })
+                .await;
+                let _ = this.update(cx, |page, cx| {
+                    if page.generation != mine {
+                        return;
+                    }
                     match result {
-                        Ok(p)=>{
-                            page.latency=p.latency_ms;
-                            page.everywhere=Some((q,Some(p.results)));
+                        Ok(p) => {
+                            page.latency = p.latency_ms;
+                            page.everywhere = Some((q, Some(p.results)));
                         }
-                        Err(e)=>page.feed_error=Some(message(&e)),
+                        Err(e) => page.feed_error = Some(message(&e)),
                     }
                     cx.notify();
                 });
-            }).detach();
+            })
+            .detach();
             return;
         }
         if q.chars().count() < 2 {
@@ -221,15 +239,17 @@ impl Search {
         if q != query {
             return ui::status_loading().into_any_element();
         }
-        let strip = h_flex().mb_4().flex_wrap().gap_x_4().gap_y_1p5().text_xs().text_color(theme.muted_foreground).children(found.servers.iter().map(|srv| {
-            let failed = matches!(srv.state, ServerState::Failed | ServerState::TimedOut);
-            h_flex()
-                .gap_1()
-                .when(failed, |d| d.text_color(theme.danger))
-                .child(div().font_medium().when(!failed, |d| d.text_color(theme.foreground.opacity(0.8))).child(srv.name.clone()))
-                .child(state_label(srv))
-                .when_some(self.latency.get(&srv.id),|d,ms|d.child(format!(" · {ms} ms")))
-        }));
+        let strip = h_flex().mb_4().flex_wrap().gap_x_4().gap_y_1p5().text_xs().text_color(theme.muted_foreground).children(
+            found.servers.iter().map(|srv| {
+                let failed = matches!(srv.state, ServerState::Failed | ServerState::TimedOut);
+                h_flex()
+                    .gap_1()
+                    .when(failed, |d| d.text_color(theme.danger))
+                    .child(div().font_medium().when(!failed, |d| d.text_color(theme.foreground.opacity(0.8))).child(srv.name.clone()))
+                    .child(state_label(srv))
+                    .when_some(self.latency.get(&srv.id), |d, ms| d.child(format!(" · {ms} ms")))
+            }),
+        );
         let body = if !found.groups.is_empty() {
             widgets::rows(cx).children(found.groups.iter().enumerate().map(|(i, g)| group_row(i, g, cx))).into_any_element()
         } else if found.done {
@@ -420,23 +440,58 @@ impl Render for Search {
         });
         let mut page = widgets::page("search").child(widgets::page_head(title, Some(sub.into()), toggle, cx));
         if all && query.is_empty() {
-            let tabs=[(Feed::Library,"Libraries"),(Feed::Continue,"Continue watching"),(Feed::Recent,"Recently added"),
-                (Feed::Watchlist,"Watchlist"),(Feed::Episodes,"Episodes"),(Feed::Backlog,"Backlog"),(Feed::Calendar,"Upcoming")];
-            let feed=self.feed;
-            let paged=matches!(feed,Feed::Library|Feed::Watchlist|Feed::Episodes|Feed::Backlog|Feed::Calendar);
-            let offset=self.offset;
-            page=page.child(h_flex().flex_wrap().gap_2().mb_4()
-                .children(tabs.into_iter().map(|(kind,label)|Button::new(label).small().outline().when(kind==feed,|b|b.primary()).label(label)
-                    .on_click(cx.listener(move|this,_,_,cx|{this.feed=kind;this.offset=0;this.retry+=1;this.update(cx);cx.notify();}))))
-                .when(paged,|d|d.child(Button::new("prev-page").small().ghost().label("Previous").disabled(offset==0)
-                    .on_click(cx.listener(|this,_,_,cx|{this.offset=this.offset.saturating_sub(30);this.retry+=1;this.update(cx);cx.notify();})))
-                    .child(format!("{}",offset/30+1))
-                    .child(Button::new("next-page").small().ghost().label("Next")
-                    .on_click(cx.listener(|this,_,_,cx|{this.offset=this.offset.saturating_add(30);this.retry+=1;this.update(cx);cx.notify();})))));
+            let tabs = [
+                (Feed::Library, "Libraries"),
+                (Feed::Continue, "Continue watching"),
+                (Feed::Recent, "Recently added"),
+                (Feed::Watchlist, "Watchlist"),
+                (Feed::Episodes, "Episodes"),
+                (Feed::Backlog, "Backlog"),
+                (Feed::Calendar, "Upcoming"),
+            ];
+            let feed = self.feed;
+            let paged = matches!(feed, Feed::Library | Feed::Watchlist | Feed::Episodes | Feed::Backlog | Feed::Calendar);
+            let offset = self.offset;
+            page = page.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .mb_4()
+                    .children(tabs.into_iter().map(|(kind, label)| {
+                        Button::new(label).small().outline().when(kind == feed, |b| b.primary()).label(label).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.feed = kind;
+                                this.offset = 0;
+                                this.retry += 1;
+                                this.update(cx);
+                                cx.notify();
+                            },
+                        ))
+                    }))
+                    .when(paged, |d| {
+                        d.child(Button::new("prev-page").small().ghost().label("Previous").disabled(offset == 0).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.offset = this.offset.saturating_sub(30);
+                                this.retry += 1;
+                                this.update(cx);
+                                cx.notify();
+                            },
+                        )))
+                        .child(format!("{}", offset / 30 + 1))
+                        .child(Button::new("next-page").small().ghost().label("Next").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.offset = this.offset.saturating_add(30);
+                                this.retry += 1;
+                                this.update(cx);
+                                cx.notify();
+                            },
+                        )))
+                    }),
+            );
         }
-        page = page.child(if let Some(e)=&self.feed_error {
+        page = page.child(if let Some(e) = &self.feed_error {
             div().text_color(theme.danger).child(e.clone()).into_any_element()
-        }else if all && (query.is_empty() || query.chars().count() >= 2) {
+        } else if all && (query.is_empty() || query.chars().count() >= 2) {
             self.everywhere_view(&query, cx)
         } else if query.chars().count() < 2 {
             ui::status_empty("Find something to watch", Some("Movies, shows, episodes, music, actors, directors, genres…".into()), cx).into_any_element()
