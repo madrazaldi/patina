@@ -50,28 +50,30 @@ jobs:
           cache-on-failure: true
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        shell: bash
+        run: tools/annotate.sh cargo clippy --workspace --all-targets --locked --keep-going
 
       # The integration tests start tools/mock_pms.py with `python3`, which Windows runners don't provide.
       - name: Test
         if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
+        run: tools/annotate.sh cargo test --workspace --locked --no-fail-fast
 
       - name: Test (unit only)
         if: runner.os == 'Windows'
-        run: cargo test --workspace --locked --lib --bins
+        shell: bash
+        run: tools/annotate.sh cargo test --workspace --locked --lib --bins --no-fail-fast
 
       - name: mpv playback tests
         if: runner.os == 'Linux'
-        run: cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
+        run: tools/annotate.sh cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
 
       - name: Big libraries
         if: runner.os == 'Linux'
-        run: cargo bench -p patina-core --bench library --locked --profile dev -- --quick
+        run: tools/annotate.sh cargo bench -p patina-core --bench library --locked --profile dev -- --quick
 
       - name: Desktop pages
         if: runner.os == 'Linux'
-        run: cargo build -p patina-desktop --locked && python3 tools/visual.py
+        run: cargo build -p patina-desktop --locked && tools/annotate.sh python3 tools/visual.py
 
       - name: Keep the changed pages
         if: failure() && runner.os == 'Linux'
@@ -88,9 +90,9 @@ jobs:
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           case "$RUNNER_OS" in
-            Linux) cargo build -p patina-desktop --locked && tools/package/linux.sh target/debug/patina "$version" dist ;;
-            macOS) brew install librsvg && cargo build -p patina-desktop --locked && tools/package/macos.sh target/debug/patina "$version" dist ;;
-            Windows) cargo build -p patina-desktop --locked && pwsh -File tools/package/windows.ps1 target/debug/patina.exe "$version" dist ;;
+            Linux) cargo build -p patina-desktop --locked && tools/annotate.sh tools/package/linux.sh target/debug/patina "$version" dist ;;
+            macOS) brew install librsvg && cargo build -p patina-desktop --locked && tools/annotate.sh tools/package/macos.sh target/debug/patina "$version" dist ;;
+            Windows) cargo build -p patina-desktop --locked && tools/annotate.sh pwsh -File tools/package/windows.ps1 target/debug/patina.exe "$version" dist ;;
           esac
           ls -l dist
 
@@ -152,7 +154,7 @@ jobs:
         run: |
           python3 ../../tools/mock_pms.py --port 32499 &
           curl --retry 20 --retry-connrefused --retry-delay 1 -sf http://127.0.0.1:32499/identity >/dev/null
-          PATINA_MOCK=http://127.0.0.1:32499 swift test
+          PATINA_MOCK=http://127.0.0.1:32499 ../../tools/annotate.sh swift test
 
   ios-app:
     name: iOS app (simulator build)
@@ -176,7 +178,7 @@ jobs:
       - name: Build for the simulator
         working-directory: ios
         run: >
-          xcodebuild -project Patina.xcodeproj -scheme Patina
+          ../tools/annotate.sh xcodebuild -project Patina.xcodeproj -scheme Patina
           -destination 'generic/platform=iOS Simulator'
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build -quiet
 
