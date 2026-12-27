@@ -90,7 +90,7 @@ jobs:
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           case "$RUNNER_OS" in
-            Linux) cargo build -p patina-desktop --locked && tools/annotate.sh tools/package/linux.sh target/debug/patina "$version" dist ;;
+            Linux) cargo build -p patina-desktop --locked && strip target/debug/patina && tools/annotate.sh tools/package/linux.sh target/debug/patina "$version" dist ;;
             macOS) brew install librsvg && cargo build -p patina-desktop --locked && tools/annotate.sh tools/package/macos.sh target/debug/patina "$version" dist ;;
             Windows) cargo build -p patina-desktop --locked && tools/annotate.sh pwsh -File tools/package/windows.ps1 target/debug/patina.exe "$version" dist ;;
           esac
