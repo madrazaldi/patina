@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 dir=$(mktemp -d)
 arch=$(dpkg --print-architecture)
 mkdir -p "$dir/DEBIAN" "$dir/usr/share/applications" "$dir/usr/share/icons/hicolor/scalable/apps"
