@@ -93,8 +93,10 @@ pub fn failure_actions(f: &patina_core::failure::PlaybackFailure) -> Vec<(Failur
 
 // ---- action menu ---------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
+    /// Something the core offers.
+    Do(Box<patina_core::screens::Action>),
     /// An action on every marked item.
     Bulk(BulkOp),
     Play,
@@ -202,13 +204,15 @@ pub struct CopyPicker {
 
 pub struct Menu {
     pub title: String,
-    pub rows: Vec<(MenuAction, &'static str, &'static str)>,
+    pub rows: Vec<(MenuAction, std::borrow::Cow<'static, str>, &'static str)>,
     pub cursor: usize,
 }
 
 // ---- text input ----------------------------------------------------------
 
 pub enum InputPurpose {
+    /// A shared setting, by its key.
+    Field(String),
     /// Name for the library view in the last column, to save.
     SaveView,
     /// Name for a new collection holding the marked items.
@@ -327,6 +331,8 @@ pub struct Input {
 // ---- confirmation --------------------------------------------------------
 
 pub enum ConfirmAction {
+    /// An action of the core.
+    Do(String),
     /// Take the marked entries out of a playlist.
     RemoveMarkedFromPlaylist {
         playlist_id: String,
@@ -633,6 +639,8 @@ pub struct EditModal {
 // ---- generic background-loaded picker ------------------------------------
 
 pub enum PickKind {
+    /// A shared setting, by its key.
+    Field(String),
     /// Saved views of the library in the last column.
     Views,
     /// A playlist for the marked items (their keys, and the playlist type).

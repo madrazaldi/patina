@@ -6,6 +6,7 @@
 // (`ASSSubtitles`).
 
 import AetherEngine
+import PatinaCore
 import SwiftUI
 
 /// How text subtitles look.
@@ -20,10 +21,35 @@ nonisolated public struct SubtitleStyle: Equatable, Sendable {
     /// 1 is the default size; 0.5 to 2 is sensible.
     public var scale: Double
     public var background: Background
+    public var color: Color
+    /// A font family; `nil` is the system's.
+    public var font: String?
+    /// Percent of the picture's height the bottom line sits at; 100 is the bottom.
+    public var position: Double
 
-    public init(scale: Double = 1, background: Background = .outline) {
+    public init(
+        scale: Double = 1, background: Background = .outline, color: Color = .white, font: String? = nil,
+        position: Double = 100
+    ) {
         self.scale = scale
         self.background = background
+        self.color = color
+        self.font = font
+        self.position = position
+    }
+
+    /// This style with what the core's settings say on top.
+    public func with(_ look: SubtitleLook) -> SubtitleStyle {
+        var style = self
+        style.scale *= look.scale
+        if let box = look.box { style.background = box ? .box : .outline }
+        if let color = look.color, let value = UInt32(color.drop { $0 == "#" }.suffix(6), radix: 16) {
+            style.color = Color(
+                red: Double(value >> 16 & 0xFF) / 255, green: Double(value >> 8 & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
+        }
+        style.font = look.font ?? style.font
+        style.position = look.position
+        return style
     }
 }
 
@@ -50,7 +76,7 @@ public struct PlayerSurface: View {
                 AetherPlayerSurface(engine: player.engine)
                     .scaleEffect(fill == .zoom ? PlayerVideoFill.zoomScale : 1)
                     .animation(.spring(response: 0.4, dampingFraction: 0.9), value: fill)
-                SubtitleOverlay(cues: player.subtitleCues, video: video, bounds: bounds, style: subtitleStyle, lift: subtitleLift)
+                SubtitleOverlay(cues: player.subtitleCues, video: video, bounds: bounds, style: subtitleStyle.with(player.subtitleLook), lift: subtitleLift)
                 ASSSubtitleLayer(subtitles: player.assSubtitles, video: video, bounds: bounds)
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -101,6 +127,7 @@ struct SubtitleOverlay: View {
         let fontSize = max(15, min(visible.height, visible.width / 1.6) * 0.052 * style.scale)
         let margin = max(visible.height * 0.05, 12)
         let side = max(visible.width * 0.06, 16)
+        let lift = max(lift, visible.height * (1 - min(max(style.position, 0), 100) / 100) * 0.9)
         ZStack {
             ForEach(imageCues, id: \.id) { cue in
                 if case .image(let image) = cue.body {
@@ -247,8 +274,8 @@ private struct SubtitleLine: View {
 
     var body: some View {
         let label = Text(text)
-            .font(.system(size: fontSize, weight: .semibold))
-            .foregroundStyle(.white)
+            .font(style.font.map { .custom($0, size: fontSize).weight(.semibold) } ?? .system(size: fontSize, weight: .semibold))
+            .foregroundStyle(style.color)
             .multilineTextAlignment(alignment)
             .lineSpacing(fontSize * 0.05)
         switch style.background {

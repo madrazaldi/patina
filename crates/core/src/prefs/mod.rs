@@ -119,6 +119,9 @@ pub struct Rules {
     /// Preferred video codec ("hevc", "h264", "av1", ...); empty for any.
     pub codec: Option<String>,
     pub hdr: Option<HdrMode>,
+    /// Playback speed to start with (1 is normal).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
 }
 
 impl Rules {
@@ -137,6 +140,7 @@ impl Rules {
             resolution: self.resolution.or(base.resolution),
             codec: self.codec.clone().or_else(|| base.codec.clone()),
             hdr: self.hdr.or(base.hdr),
+            speed: self.speed.or(base.speed),
         }
     }
 
@@ -395,6 +399,7 @@ pub fn remember_tracks(app: &AppState, q: &crate::tracks::Query) -> Result<()> {
         resolution: current.resolution,
         codec: current.codec,
         hdr: current.hdr,
+        speed: current.speed,
     };
     save(app, Some(&q.show), Some(&title), merged)?;
     app.toast(format!("Remembered these tracks for {title}"));
@@ -422,6 +427,62 @@ pub fn preferred_version(app: &AppState, item: &Metadata) -> usize {
     media_index(scope_for(app, item).as_ref(), item, None)
 }
 
+/// The speed `item` starts at, if its show or profile has one.
+pub fn speed_for(scope: Option<&Scope>, item: &Metadata) -> Option<f64> {
+    if !matches!(item.kind(), "movie" | "episode") {
+        return None;
+    }
+    effective(&load(), scope?, show_of(item)).speed.filter(|s| (0.25..=4.0).contains(s))
+}
+
+/// Start `item`'s show at `speed` from now on; 1 forgets it. Fails for anything but an episode.
+pub fn remember_speed(scope: &Scope, item: &Metadata, speed: f64) -> Result<String> {
+    let show = show_of(item).filter(|_| item.kind() == "episode").ok_or_else(|| anyhow!("Only a show can remember its speed."))?;
+    let title = item.grandparent_title.clone().unwrap_or_else(|| "this show".into());
+    storage::update_json::<Vec<Entry>, _>(&path(), |entries| {
+        let mut rules = find(entries, scope, Some(show)).map(|e| e.rules.clone()).unwrap_or_default();
+        rules.speed = Some(speed).filter(|s| (s - 1.0).abs() > 0.001);
+        store(entries, scope, Some(show), Some(&title), rules);
+    })?;
+    Ok(title)
+}
+
+/// How well one version of `item` suits the rules of `scope`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fit {
+    /// 0 is what was asked for; larger is further from it.
+    pub distance: i32,
+    /// There are version rules, and this version meets them.
+    pub quality_asked: bool,
+    /// The preferred audio language this version has, by name.
+    pub audio: Option<String>,
+    /// A preferred audio language was asked for and is missing.
+    pub audio_missing: bool,
+    /// Subtitles are wanted and there are none in the languages asked for.
+    pub subtitles_missing: bool,
+}
+
+/// `ruled` is the item as the server of `scope` knows it: a show's rules go by its key there.
+pub fn fit(scope: Option<&Scope>, ruled: &Metadata, item: &Metadata, index: usize) -> Fit {
+    let rules = scope.map(|s| effective(&load(), s, show_of(ruled)).resolve());
+    let (Some(rules), Some(media)) = (rules, item.media.get(index)) else { return Fit::default() };
+    let distance = if rules.has_version_rules() { version_distance(&rules, media) } else { 0 };
+    let mut fit = Fit { distance, quality_asked: rules.has_version_rules() && distance == 0, ..Default::default() };
+    let Some(part) = media.parts.first().filter(|p| !p.streams.is_empty()) else { return fit };
+    if !rules.audio.is_empty() {
+        let found = pick_audio(&rules, part).filter(|s| stream_lang(s).is_some_and(|l| rules.audio.contains(&l)));
+        fit.audio_missing = found.is_none();
+        fit.audio = found.and_then(|s| s.language.clone().or_else(|| s.language_code.clone()));
+    }
+    let wants = match rules.subtitles {
+        SubtitleMode::Always => true,
+        SubtitleMode::Foreign => fit.audio_missing,
+        _ => false,
+    };
+    fit.subtitles_missing = wants && !rules.sub_langs().is_empty() && pick_full_subtitle(&rules, &part.subtitle_streams().collect::<Vec<_>>()).is_none();
+    fit
+}
+
 /// The track rules that apply to `item` when it starts: `None` for anything but a movie
 /// or episode, a resumed item (it keeps the tracks it had), or no track rules.
 fn track_rules(scope: Option<&Scope>, item: &Metadata) -> Option<Resolved> {
@@ -435,11 +496,33 @@ fn track_rules(scope: Option<&Scope>, item: &Metadata) -> Option<Resolved> {
 /// Select the rules' tracks in `item`; returns the part and the streams that changed.
 fn choose_in(rules: &Resolved, item: &mut Metadata, media_index: usize) -> Option<(i64, Option<i64>, Option<i64>)> {
     let index = if media_index < item.media.len() { media_index } else { 0 };
-    let part = item.media.get_mut(index).and_then(|m| m.parts.first_mut())?;
+    let parts = &mut item.media.get_mut(index)?.parts;
+    // The other files of the version follow the first, whose choice Plex applies to them all.
+    for part in parts.iter_mut().skip(1) {
+        let choice = choose_streams(rules, part);
+        apply_choice(part, &choice);
+    }
+    let part = parts.first_mut()?;
     let part_id = part.id?;
     let choice = choose_streams(rules, part);
     let (audio, subtitle) = apply_choice(part, &choice);
     (audio.is_some() || subtitle.is_some()).then_some((part_id, audio, subtitle))
+}
+
+/// Select the rules' tracks in `item` without telling the server, for a file played elsewhere
+/// (a download).
+pub fn select_auto(scope: Option<&Scope>, item: &mut Metadata, media_index: usize) {
+    let mut fresh = item.clone();
+    // A download starts from the beginning of its own life: a resume point doesn't pin its tracks.
+    fresh.view_offset = None;
+    if let Some(rules) = track_rules(scope, &fresh) {
+        choose_in(&rules, item, media_index);
+    }
+}
+
+/// The language of a track as a comparable key ("eng"); `None` when it has none.
+pub fn stream_language(s: &Stream) -> Option<String> {
+    stream_lang(s)
 }
 
 /// Apply the rules to the streams of an item that is about to play: select the

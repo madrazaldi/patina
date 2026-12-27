@@ -35,7 +35,7 @@ The mock logs every timeline, scrobble and stream-selection call. Downloads go t
 
 ## CI and releases
 
-`.github/workflows/ci.yml` runs on every push to `main` and every PR: clippy with `-D warnings` and `cargo test` on Linux, macOS and Windows (Windows runs unit tests only) for the Rust crates (the desktop app included; Linux installs the GPUI system libraries), and the mpv smoke test on Linux. `CI OK` is the single required check.
+`.github/workflows/ci.yml` runs on every push to `main` and every PR: clippy with `-D warnings` and `cargo test` on Linux and macOS for the Rust crates (the desktop app included; Linux installs the GPUI system libraries), and the mpv smoke test on Linux. `CI OK` is the single required check.
 
 To release, run `tools/release.sh 0.2.0` on a clean `main` (it bumps `version` in `[workspace.package]`, refreshes `Cargo.lock`, commits and tags `v0.2.0`), then `git push origin main v0.2.0`. `release.yml` builds `patina` (the desktop app) archives for macOS arm64 (not signed or notarized), Linux x86_64 and arm64 and Windows, `patina-tui` archives for all five targets, and `SHA256SUMS` into a draft GitHub release with notes grouped by `.github/release.yml`. A tag with a suffix (`v0.2.0-rc.1`) is a pre-release. Publish it by hand. The project is dual-licensed MIT OR Apache-2.0.
 
@@ -52,6 +52,9 @@ To release, run `tools/release.sh 0.2.0` on a clean `main` (it bumps `version` i
 
 - **Core state.** A front end builds `AppState` with its `EventSink`. `AppState` holds the session, settings and player state. Its setters store a value and then emit a `CoreEvent` (`stage`, `session`, `now-playing`, `queue`, `activities`, `revision` (optionally preceded by `changes`, the sections and items it covers), `toast`, `downloads`, `sessions-changed`, ...) to the sink.
 - **TUI sink.** `TuiSink` (`crates/tui/src/tui/mod.rs`) sends each event into the UI loop as `Msg::Core(event)`. The CLI has its own sink in `cli.rs`.
+- **Shared screens and settings.** `crates/core/src/screens.rs` describes the Discover pages, the setup guide, storage, diagnostics and the player's tracks and timing as data (sections, rows, cards, actions with ids), and `form.rs` the settings all front ends have. The desktop app (`pages/screen.rs`, `pages/settings/shared.rs`), the TUI (`rows/screen.rs`) and iOS (`CoreScreen.swift`, `SharedSettings.swift`) only draw them. Add a page, action or setting there first.
+- **Files on disk are versioned.** `schema.json` holds the version; `migrate.rs` upgrades older folders after a backup. A new field with a default needs nothing; anything else needs a migration, a bump of `VERSION` and a fixture in `crates/core/tests/fixtures`.
+- **Desktop pages have references.** `python3 tools/visual.py` compares them with `crates/desktop/tests/screens`; after a change that is meant, run it with `--update` and look at the pictures in `target/visual`. An icon-only button gets its name with `.named("…")`, not `.tooltip("…")`.
 - **Shared config.** The desktop app and the TUI read and write the same `config.toml` and `downloads.json`, and may run at the same time (cross-process `flock` locks on a sibling file with the extension swapped for `.lock`, such as `config.lock` and `downloads.lock`; atomic replacement). `update_settings` re-reads the file before saving. TUI-only settings go in `Settings.tui`; the `ui` section is GUI-only.
 - **Lenient deserialization** (`crates/plex/src/de.rs`). Plex changes scalar types between endpoints and versions (string vs number, bool vs `0`/`1`). Put new numeric, bool, string or ID fields through `de::opt_*` / `de::boolean`, and single-or-list arrays through `one_or_many`. Otherwise one odd field fails the whole response.
 

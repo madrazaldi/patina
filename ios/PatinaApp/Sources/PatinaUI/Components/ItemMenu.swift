@@ -71,6 +71,15 @@ struct ItemMenu: View {
             }
         }
 
+        let more = Commands.itemActions(store.app, item: item)
+        if !more.isEmpty {
+            Section {
+                ForEach(more) { a in
+                    Button(a.label, systemImage: Self.icon(a.id)) { store.run(a, changed: { store.refresh() }) }
+                }
+            }
+        }
+
         // What follows edits the connected server, so it is not offered for an item found on another one.
         if foreign == nil {
             Section {
@@ -156,6 +165,16 @@ struct ItemMenu: View {
         }
     }
 
+    private static func icon(_ action: String) -> String {
+        switch action.prefix(while: { $0 != ":" }) {
+        case "play-best": "wand.and.stars"
+        case "open": "square.stack.3d.up"
+        case "random-episode": "shuffle"
+        case "hide": "hand.thumbsdown"
+        default: "hand.thumbsup"
+        }
+    }
+
     @ViewBuilder
     private var downloadButton: some View {
         if let saved = store.downloaded(item) {
@@ -171,6 +190,11 @@ struct ItemMenu: View {
             }
         } else {
             Button("Download", systemImage: "arrow.down.circle") { store.download(item) }
+            Menu("Download As", systemImage: "arrow.down.circle.badge.gearshape") {
+                ForEach(Config.QUALITIES, id: \.id) { q in
+                    Button(q.label) { store.download(item, .init(quality: q.id)) }
+                }
+            }
         }
     }
 }

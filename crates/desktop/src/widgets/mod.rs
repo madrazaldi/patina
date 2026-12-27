@@ -129,7 +129,20 @@ pub fn failed(message: impl Into<SharedString>, cx: &App) -> Div {
 
 /// A ghost icon button.
 pub fn icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>, tooltip: impl Into<SharedString>) -> Button {
-    Button::new(id).ghost().small().icon(icon).tooltip(tooltip.into())
+    Button::new(id).ghost().small().icon(icon).named(tooltip)
+}
+
+/// A button that shows no text still needs a name.
+pub trait Named {
+    /// The tooltip, which is also what a screen reader calls the button.
+    fn named(self, name: impl Into<SharedString>) -> Self;
+}
+
+impl Named for Button {
+    fn named(self, name: impl Into<SharedString>) -> Self {
+        let name = name.into();
+        self.tooltip(name.clone()).accessibility_label(name)
+    }
 }
 
 /// Ask before something destructive; `on_ok` runs when confirmed.

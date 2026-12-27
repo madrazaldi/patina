@@ -286,6 +286,7 @@ impl App {
                 let Some(key) = st.key.clone() else { return };
                 self.server_op(Refresh::Item(rating_key.clone()), "Subtitle downloaded", move |s| async move { s.download_subtitle(&rating_key, &key).await });
             }
+            (PickKind::Field(key), PickEntry::Text(v)) => self.save_field(&key, v.into()),
             (PickKind::Setting(key), PickEntry::Text(v)) => self.save_setting(key, Some(v)),
             (PickKind::AutoShow { show }, PickEntry::Text(id)) => self.pick_auto_show(show, id),
             (PickKind::Auto { field, show }, PickEntry::Text(v)) => self.save_auto(field, show, v),

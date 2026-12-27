@@ -8,7 +8,7 @@ pub(super) struct Entry {
     pub(super) uid: u64,
     pub(super) item: Metadata,
     pub(super) media_index: usize,
-    pub(super) transcode_session: Option<String>,
+    pub(super) transcode_sessions: Vec<String>,
 }
 
 /// Per-item playback state.
@@ -20,7 +20,7 @@ pub(super) struct Current {
     pub(super) duration_ms: i64,
     pub(super) paused: bool,
     pub(super) reached_end: bool,
-    pub(super) transcode_session: Option<String>,
+    pub(super) transcode_sessions: Vec<String>,
     /// Ignore track changes until this instant (we are applying Plex's choice).
     pub(super) applying_until: Instant,
     /// Sidecar subtitle URL -> Plex stream id.
@@ -87,6 +87,16 @@ pub(super) struct Player {
     pub(super) initial_start: Option<(String, i64)>,
     /// More of the Plex queue is being fetched.
     pub(super) extending: bool,
+    /// The last item played to its end, so what starts now follows by itself.
+    pub(super) flowed: bool,
+    /// Episodes in a row that followed by themselves.
+    pub(super) in_a_row: u32,
+    /// Counts the waits between episodes, so an old timer can't end a newer one.
+    pub(super) wait: u64,
+    /// What [`Tune::AcceptAdvice`] switches to.
+    pub(super) advice: Option<crate::recommend::Choice>,
+    /// The speed came from a show's rules, not from the viewer.
+    pub(super) ruled_speed: bool,
 }
 
 /// Results of requests made off the loop, so slow answers never hold up mpv's events.
@@ -99,6 +109,10 @@ pub(super) enum Internal {
     Added { uids: Vec<u64>, queue: Option<MediaContainer> },
     /// The items of the Plex play queue, to find what follows the end of the local one.
     Upcoming { items: Vec<Metadata> },
+    /// The countdown or intermission with this number is over.
+    WaitOver { wait: u64 },
+    /// A copy that suits the connection better than the one that keeps stopping.
+    Advice { uid: u64, choice: Option<crate::recommend::Choice> },
 }
 
 pub(super) async fn spawn_mpv(
@@ -116,7 +130,8 @@ pub(super) async fn spawn_mpv(
         let _ = old.quit().await;
         old.wait(Duration::from_secs(3)).await;
     }
-    let (mpv, events) = match crate::platform::engine() {
+    let integrated = settings.integrated.then(|| app.player.engine.lock().unwrap().clone()).flatten();
+    let (mpv, events) = match crate::platform::engine().or(integrated) {
         // The app's own engine, which speaks mpv's IPC.
         Some(engine) => {
             let (reader, writer) = engine.open().context("starting the player")?;
@@ -125,19 +140,18 @@ pub(super) async fn spawn_mpv(
             mpv.set_property("http-header-fields", Value::Array(headers)).await.context("starting the player")?;
             (mpv, events)
         }
-        None => Mpv::spawn(SpawnOptions {
-            program: settings.mpv_program(),
-            extra_args: split_args(&settings.extra_args),
-            http_headers: headers,
-        })
-        .await
-        .context("starting mpv (set its path in Settings → Player if it is not on PATH)")?,
+        None => {
+            let program = settings.mpv_program();
+            check_mpv(app, &program).await?;
+            Mpv::spawn(SpawnOptions { program, extra_args: split_args(&settings.extra_args), http_headers: headers }).await.context("starting mpv")?
+        }
     };
     if !is_current(app, generation) {
         // A newer request arrived while this mpv started: it is not wanted.
         let _ = mpv.quit().await;
         return Err(Superseded.into());
     }
+    controls::apply_style(&mpv, &settings.subtitle_style, false).await;
     if !settings.media_controls {
         // mpv publishes Now Playing and answers media keys itself unless told not to
         // (older mpv lacks the property).
@@ -145,6 +159,21 @@ pub(super) async fn spawn_mpv(
     }
     *app.player.active.lock().unwrap() = Some(mpv.clone());
     Ok((mpv, events))
+}
+
+/// Refuse an mpv that is missing or too old before it fails in ways nobody can read. An mpv
+/// that passed is not asked again while it stays the same file.
+async fn check_mpv(app: &AppState, program: &str) -> Result<()> {
+    let stamp = (program.to_string(), std::fs::metadata(program).ok().and_then(|m| m.modified().ok()));
+    if app.player.checked.lock().unwrap().as_ref() == Some(&stamp) {
+        return Ok(());
+    }
+    let status = crate::ops::setup::mpv_status_of(program).await;
+    if !status.usable() {
+        return Err(anyhow!("{} {}", status.summary, status.steps.join(" · ")));
+    }
+    *app.player.checked.lock().unwrap() = Some(stamp);
+    Ok(())
 }
 
 /// Forget the player if it is still the active one; true when it was.
@@ -230,6 +259,11 @@ pub(super) async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, 
         recovered: None,
         initial_start: None,
         extending: false,
+        flowed: false,
+        in_a_row: 0,
+        wait: 0,
+        advice: None,
+        ruled_speed: false,
     };
 
     // Resolve stream URLs up front; items that cannot be played are dropped so
@@ -302,7 +336,10 @@ pub(super) async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, 
             }
             Some(msg) = internal.recv() => p.on_internal(msg).await,
             _ = ticker.tick() => p.tick().await,
-            _ = state_ticker.tick() => p.tracker.publish(&p.app, false),
+            _ = state_ticker.tick() => {
+                p.look_for_better();
+                p.tracker.publish(&p.app, false);
+            }
         }
     }
 
@@ -317,7 +354,7 @@ pub(super) async fn run(app: AppState, req: PlayRequest, origin: Option<Scope>, 
         let completed = c.reached_end;
         p.finish(&c, completed);
     }
-    for session in p.entries.iter().filter_map(|e| e.transcode_session.as_ref()) {
+    for session in p.entries.iter().flat_map(|e| &e.transcode_sessions) {
         reporter(&app).send(server.clone(), Op::StopTranscode(session.clone()));
     }
     let ours = release(&app, &mpv);

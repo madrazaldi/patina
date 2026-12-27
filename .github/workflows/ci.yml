@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         # 26.04 for mpv 0.38+ (the smoke test needs the newer loadfile signature).
-        os: [ubuntu-26.04, macos-latest, windows-latest]
+        os: [ubuntu-26.04, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           # mpv and ffmpeg for the playback tests, the rest for GPUI (crates/desktop).
-          sudo apt-get install -y libssl-dev mpv ffmpeg \
+          sudo apt-get install -y libssl-dev mpv ffmpeg rpm librsvg2-bin xvfb mesa-vulkan-drivers fonts-dejavu-core \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
 
       # Self-hosted runners keep target/ between runs.
@@ -50,27 +50,79 @@ jobs:
           cache-on-failure: true
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: tools/annotate.sh cargo clippy --workspace --all-targets --locked --keep-going
 
-      # The integration tests start tools/mock_pms.py with `python3`, which Windows runners don't provide.
       - name: Test
-        if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
-
-      - name: Test (unit only)
-        if: runner.os == 'Windows'
-        run: cargo test --workspace --locked --lib --bins
+        run: tools/annotate.sh cargo test --workspace --locked --no-fail-fast
 
       - name: mpv playback tests
         if: runner.os == 'Linux'
-        run: cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
+        run: tools/annotate.sh cargo test -p patina-core --test reliability --test outages --locked -- --ignored --test-threads=1 mpv_
+
+      - name: Big libraries
+        if: runner.os == 'Linux'
+        run: tools/annotate.sh cargo bench -p patina-core --bench library --locked --profile dev -- --quick
+
+      - name: Desktop pages
+        if: runner.os == 'Linux'
+        run: cargo build -p patina-desktop --locked && tools/annotate.sh python3 tools/visual.py
+
+      - name: Keep the changed pages
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-pages
+          path: target/visual
+          if-no-files-found: ignore
+
+      # The installers, unsigned and from a debug build: this checks the scripts, not the binary.
+      - name: Package
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          case "$RUNNER_OS" in
+            Linux) cargo build -p patina-desktop --locked && strip target/debug/patina && tools/annotate.sh tools/package/linux.sh target/debug/patina "$version" dist ;;
+            macOS) brew install librsvg && cargo build -p patina-desktop --locked && tools/annotate.sh tools/package/macos.sh target/debug/patina "$version" dist ;;
+          esac
+          ls -l dist
+
+  # The oldest Rust that Cargo.toml promises (`rust-version`) still builds everything.
+  msrv:
+    name: Rust ${{ matrix.rust }} (oldest supported)
+    runs-on: ubuntu-26.04
+    strategy:
+      matrix:
+        rust: ["1.95"]
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cargo.toml promises this version
+        run: grep -qx 'rust-version = "${{ matrix.rust }}"' Cargo.toml
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+
+      - name: Check
+        run: cargo check --workspace --locked
 
   # The iOS app's backend package. It builds and tests on macOS with no simulator.
-  # Informational for now: it is not one of the jobs that CI OK waits on.
   ios:
     name: iOS package (PatinaKit)
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -87,14 +139,17 @@ jobs:
       - name: Build the core
         run: PROFILE=dev ios/build-core.sh
 
+      # The bridge tests sign in to the mock server and play from it through the real core.
       - name: Swift test
         working-directory: ios/PatinaKit
-        run: swift test
+        run: |
+          python3 ../../tools/mock_pms.py --port 32499 &
+          curl --retry 20 --retry-connrefused --retry-delay 1 -sf http://127.0.0.1:32499/identity >/dev/null
+          PATINA_MOCK=http://127.0.0.1:32499 ../../tools/annotate.sh swift test
 
   ios-app:
     name: iOS app (simulator build)
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -114,7 +169,7 @@ jobs:
       - name: Build for the simulator
         working-directory: ios
         run: >
-          xcodebuild -project Patina.xcodeproj -scheme Patina
+          ../tools/annotate.sh xcodebuild -project Patina.xcodeproj -scheme Patina
           -destination 'generic/platform=iOS Simulator'
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build -quiet
 
@@ -122,7 +177,7 @@ jobs:
   ok:
     name: CI OK
     if: always()
-    needs: [rust]
+    needs: [rust, msrv, ios, ios-app]
     runs-on: ubuntu-24.04
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')

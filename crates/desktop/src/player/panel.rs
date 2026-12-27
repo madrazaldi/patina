@@ -129,7 +129,7 @@ impl Render for PlayerPanel {
                             .ghost()
                             .small()
                             .icon(if ps.muted { IconName::VolumeX } else { IconName::Volume2 })
-                            .tooltip(if ps.muted { "Unmute" } else { "Mute" })
+                            .named(if ps.muted { "Unmute" } else { "Mute" })
                             .text_color(if ps.muted { tint } else { muted })
                             .on_click(|_, _, cx| tune(Tune::Mute { on: None }, cx)),
                     )
@@ -140,6 +140,53 @@ impl Render for PlayerPanel {
             .child(repeat)
             .child(sleep)
             .when_some(sleep_note, |d, n| d.child(div().text_xs().text_color(muted).child(n)));
+
+        // Tracks, timing and looks.
+        let tracks = |kind: &'static str| -> Vec<_> { ps.tracks.iter().filter(|t| t.kind == kind).cloned().collect() };
+        let choose = |kind: &'static str, text: &str| {
+            let list = tracks(kind);
+            let any = list.iter().any(|t| t.selected);
+            (!list.is_empty()).then(|| {
+                h_flex().items_start().gap_2p5().child(label(text).pt_1()).child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .when(kind == "sub", |d| d.child(chip("sub-off".into(), !any).label("Off").on_click(|_, _, cx| tune(Tune::Subtitle { id: None }, cx))))
+                        .children(list.into_iter().map(|t| {
+                            let id = t.id;
+                            chip((kind, id as usize).into(), t.selected)
+                                .label(t.label)
+                                .on_click(move |_, _, cx| tune(if kind == "sub" { Tune::Subtitle { id: Some(id) } } else { Tune::Audio { id } }, cx))
+                        })),
+                )
+            })
+        };
+        let step = |id: &'static str, text: &str, value: String, less: Tune, more: Tune, reset: Tune| {
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1().text_xs().text_color(muted).child(text.to_string()))
+                .child(Button::new((id, 0usize)).ghost().xsmall().icon(IconName::Minus).named(format!("{text}: less")).on_click(move |_, _, cx| tune(less.clone(), cx)))
+                .child(Button::new((id, 1usize)).ghost().xsmall().label(value).tooltip(format!("{text}: reset")).on_click(move |_, _, cx| tune(reset.clone(), cx)))
+                .child(Button::new((id, 2usize)).ghost().xsmall().icon(IconName::Plus).named(format!("{text}: more")).on_click(move |_, _, cx| tune(more.clone(), cx)))
+        };
+        let episode = s.now_playing.as_ref().is_some_and(|n| n.item.kind() == "episode");
+        let picture = (!track).then(|| {
+            let (sub, audio, scale) = (ps.subtitle_delay, ps.audio_delay, ps.subtitle_scale);
+            v_flex()
+                .gap_2()
+                .children(choose("audio", "Audio"))
+                .children(choose("sub", "Subs"))
+                .child(step("sub-delay", "Subtitle timing", format!("{sub:+.1} s"), Tune::SubtitleDelay { seconds: sub - 0.1 }, Tune::SubtitleDelay { seconds: sub + 0.1 }, Tune::SubtitleDelay { seconds: 0. }))
+                .child(step("audio-delay", "Audio timing", format!("{audio:+.1} s"), Tune::AudioDelay { seconds: audio - 0.1 }, Tune::AudioDelay { seconds: audio + 0.1 }, Tune::AudioDelay { seconds: 0. }))
+                .child(step("sub-size", "Subtitle size", format!("{scale}%"), Tune::SubtitleScale { percent: scale.saturating_sub(10) }, Tune::SubtitleScale { percent: scale + 10 }, Tune::SubtitleScale { percent: 100 }))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .when(episode, |d| d.child(Button::new("remember-speed").outline().xsmall().label(format!("Always {}x for this show", ps.speed)).on_click(|_, _, cx| tune(Tune::RememberSpeed, cx))))
+                        .when(!video::covers(cx), |d| d.child(Button::new("mpv-stats").outline().xsmall().label("Statistics in mpv").on_click(|_, _, cx| tune(Tune::Stats, cx)))),
+                )
+        });
 
         let separator = || div().flex_none().h_px().bg(theme.border);
         let chapters = (!ps.chapters.is_empty()).then(|| {
@@ -214,6 +261,7 @@ impl Render for PlayerPanel {
             .p_4()
             .gap_4()
             .child(controls)
+            .when_some(picture, |d, p| d.child(separator()).child(p))
             .when_some(chapters, |d, c| d.child(separator()).child(c))
             .child(separator())
             .child(diagnostics)

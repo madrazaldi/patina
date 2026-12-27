@@ -7,8 +7,9 @@
 //! order and keeps the backlog small while Plex is slow:
 //!
 //! * progress checkpoints for the same item collapse into the newest one;
-//! * the final `stopped` report replaces the pending progress it supersedes and
-//!   is never dropped (it, scrobbles and stream choices are retried);
+//! * the final report of an item ([`Op::Final`]) replaces the pending progress it supersedes.
+//!   It is written to the offline outbox ([`crate::offline`]) before it is sent, so when
+//!   retrying here gives up, or Patina quits, the outbox still delivers it later;
 //! * a progress report is never sent after a newer report of the same item was
 //!   queued, and requests that hang are cut off after a timeout.
 
@@ -26,6 +27,9 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Timeline(TimelineUpdate),
+    /// How playback of an item ended: a `stopped` timeline, then a scrobble when it was
+    /// watched. `receipt` names its entry in the outbox.
+    Final { update: TimelineUpdate, watched: bool, receipt: Option<String> },
     Scrobble { rating_key: String },
     Streams { part_id: i64, audio: Option<i64>, subtitle: Option<i64> },
     PlayQueue(QueueOp),
@@ -46,7 +50,7 @@ impl Op {
     /// The item a timeline report or scrobble is about.
     fn subject(&self) -> Option<&str> {
         match self {
-            Op::Timeline(u) => Some(&u.rating_key),
+            Op::Timeline(u) | Op::Final { update: u, .. } => Some(&u.rating_key),
             Op::Scrobble { rating_key } => Some(rating_key),
             _ => None,
         }
@@ -60,7 +64,7 @@ impl Op {
     fn is_important(&self) -> bool {
         match self {
             Op::Timeline(u) => u.state == TimelineState::Stopped,
-            Op::Scrobble { .. } | Op::Streams { .. } | Op::PlayQueue(_) | Op::StopTranscode(_) => true,
+            Op::Final { .. } | Op::Scrobble { .. } | Op::Streams { .. } | Op::PlayQueue(_) | Op::StopTranscode(_) => true,
             Op::PingTranscode(_) => false,
         }
     }
@@ -102,7 +106,7 @@ impl<T: PartialEq> Pending<T> {
     pub fn push(&mut self, target: T, op: Op) {
         let job = Job { target, op, attempts: 0, not_before: None };
         match &job.op {
-            Op::Timeline(_) => {
+            Op::Timeline(_) | Op::Final { .. } => {
                 // Fold into the last pending job about this item when that is
                 // progress: only the newest checkpoint (or the final stop) matters.
                 let last = self.jobs.iter().rposition(|j| j.target == job.target && j.op.subject() == job.op.subject());
@@ -160,6 +164,9 @@ impl<T: PartialEq> Pending<T> {
 /// How the worker reaches the server.
 pub trait Sink<T>: Send + Sync + 'static {
     fn send(&self, target: &T, op: &Op) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// An important job was given up on after its last attempt.
+    fn gave_up(&self, _op: &Op, _error: &str) {}
 }
 
 /// Tuning, so tests can run quickly.
@@ -270,17 +277,36 @@ async fn worker<T: PartialEq + Clone + Send + 'static, S: Sink<T>>(mut rx: mpsc:
             pending.retry(job, delay);
         } else {
             tracing::debug!("plex report dropped: {error}");
+            if job.op.is_important() {
+                sink.gave_up(&job.op, &error);
+            }
         }
     }
 }
 
 /// The app's sink: talks to the Plex server a job was queued for.
-struct PlexSink;
+struct PlexSink {
+    /// Told when a final report had to be left to the outbox.
+    app: std::sync::Weak<crate::state::Inner>,
+}
 
 impl Sink<PlexServer> for PlexSink {
     async fn send(&self, server: &PlexServer, op: &Op) -> Result<(), String> {
         let result = match op {
             Op::Timeline(update) => server.timeline(update).await,
+            Op::Final { update, watched, receipt } => {
+                let mut sent = server.timeline(update).await;
+                if sent.is_ok() && *watched {
+                    sent = server.scrobble(&update.rating_key).await;
+                }
+                if sent.is_ok()
+                    && let Some(receipt) = receipt.clone()
+                    && let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::offline::delivered(&receipt)).await
+                {
+                    tracing::warn!("could not clear a delivered watch from the outbox: {e:#}");
+                }
+                sent
+            }
             Op::Scrobble { rating_key } => server.scrobble(rating_key).await,
             Op::Streams { part_id, audio, subtitle } => server.select_streams(*part_id, *audio, *subtitle, true).await,
             Op::PlayQueue(QueueOp::Remove { queue, item }) => server.remove_from_play_queue(*queue, *item).await.map(|_| ()),
@@ -291,6 +317,16 @@ impl Sink<PlexServer> for PlexSink {
             Op::StopTranscode(session) => server.stop_transcode(session).await,
         };
         result.map_err(|e| e.to_string())
+    }
+
+    fn gave_up(&self, op: &Op, error: &str) {
+        let Op::Final { receipt: Some(receipt), .. } = op else { return };
+        if let Err(e) = crate::offline::undelivered(receipt, error) {
+            tracing::warn!("could not update the outbox: {e:#}");
+        }
+        if let Some(inner) = self.app.upgrade() {
+            AppState::from_inner(inner).toast("The server can't be reached. Your watch progress is saved and will sync when it is back.");
+        }
     }
 }
 
@@ -311,7 +347,7 @@ pub async fn flush(app: &AppState, timeout: Duration) -> bool {
 /// The app's reporter. One worker for all playback keeps reports in order
 /// across consecutive playbacks (a retry never overtakes the stop before it).
 pub fn reporter(app: &AppState) -> &Reporter<PlexServer> {
-    app.report.reporter.get_or_init(|| Reporter::spawn(app.runtime(), PlexSink, Config::default()))
+    app.report.reporter.get_or_init(|| Reporter::spawn(app.runtime(), PlexSink { app: app.downgrade() }, Config::default()))
 }
 
 #[cfg(test)]
@@ -481,6 +517,29 @@ mod tests {
         let seen = fake.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert!(matches!(&seen[0], Op::Timeline(u) if u.time_ms == 42_000 && u.state == TimelineState::Stopped));
+    }
+
+    #[tokio::test]
+    async fn an_outage_longer_than_the_retries_hands_the_final_report_over() {
+        #[derive(Clone, Default)]
+        struct Down(Arc<Mutex<Vec<(Op, String)>>>);
+        impl Sink<&'static str> for Down {
+            async fn send(&self, _: &&'static str, _: &Op) -> Result<(), String> {
+                Err("connection refused".into())
+            }
+            fn gave_up(&self, op: &Op, error: &str) {
+                self.0.lock().unwrap().push((op.clone(), error.into()));
+            }
+        }
+        let down = Down::default();
+        let reporter = Reporter::spawn(&tokio::runtime::Handle::current(), down.clone(), fast());
+        let Op::Timeline(last) = update("1", TimelineState::Stopped, 100_000) else { unreachable!() };
+        let end = Op::Final { update: last, watched: true, receipt: Some("r1".into()) };
+        reporter.send("s", update("1", TimelineState::Playing, 90_000));
+        reporter.send("s", end.clone());
+        assert!(reporter.flush(Duration::from_secs(5)).await);
+        let lost = down.0.lock().unwrap().clone();
+        assert_eq!(lost, vec![(end, "connection refused".to_string())], "only the final report is handed over, once");
     }
 
     #[tokio::test]

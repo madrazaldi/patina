@@ -26,6 +26,7 @@ pub struct Home {
     /// The last good list, shown while reloading or after a failed reload.
     stale: Option<Vec<Hub>>,
     revision: u64,
+    tick: u64,
     customizing: bool,
     index: usize,
     _subs: Vec<Subscription>,
@@ -39,21 +40,22 @@ impl Home {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = store(cx);
         let subs = vec![cx.observe(&store, |this: &mut Self, store, cx| {
-            if store.read(cx).revision != this.revision {
+            if store.read(cx).revision != this.revision || store.read(cx).screens_tick != this.tick {
                 this.load(cx);
             }
             cx.notify();
         })];
-        let mut this = Self { hubs: Load::Loading, stale: None, revision: 0, customizing: false, index: 0, _subs: subs };
+        let mut this = Self { hubs: Load::Loading, stale: None, revision: 0, tick: 0, customizing: false, index: 0, _subs: subs };
         this.load(cx);
         this
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.revision = store(cx).read(cx).revision;
+        self.tick = store(cx).read(cx).screens_tick;
         let app = core(cx);
         cx.spawn(async move |this, cx| {
-            let result = bg(async move { Ok::<_, anyhow::Error>(app.server()?.home_hubs(20).await?) }).await;
+            let result = bg(async move { patina_core::unified::home(&app).await }).await;
             this.update(cx, |h, cx| {
                 h.hubs = Load::from_result(result);
                 if let Some(list) = h.hubs.ready() {
@@ -144,7 +146,7 @@ impl Home {
             .border_1()
             .border_color(theme.border)
             .bg(theme.colors.group_box)
-            .children(art_of(item.art.as_deref(), 1280., 720., None).map(|i| i.absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
+            .children(art_of(item.art.as_deref(), 1280., 720., item.server_id()).map(|i| i.absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
             .child(div().absolute().inset_0().bg(linear_gradient(90., linear_color_stop(bg.opacity(0.95), 0.), linear_color_stop(bg.opacity(0.), 0.75))))
             .child(div().absolute().inset_0().bg(linear_gradient(0., linear_color_stop(bg.opacity(0.7), 0.), linear_color_stop(bg.opacity(0.), 0.4))))
             .child(
@@ -178,12 +180,12 @@ impl Home {
                         .items_center()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(Button::new("hero-prev").outline().small().icon(IconName::ChevronLeft).tooltip("Previous").on_click(cx.listener(move |this, _, _, cx| {
+                        .child(Button::new("hero-prev").outline().small().icon(IconName::ChevronLeft).named("Previous").on_click(cx.listener(move |this, _, _, cx| {
                             this.index = (this.index + count - 1) % count;
                             cx.notify();
                         })))
                         .child(div().px_1().child(format!("{:02} / {:02}", i + 1, count)))
-                        .child(Button::new("hero-next").outline().small().icon(IconName::ChevronRight).tooltip("Next").on_click(cx.listener(move |this, _, _, cx| {
+                        .child(Button::new("hero-next").outline().small().icon(IconName::ChevronRight).named("Next").on_click(cx.listener(move |this, _, _, cx| {
                             this.index = (this.index + 1) % count;
                             cx.notify();
                         }))),
@@ -225,8 +227,8 @@ impl Home {
                     .border_t_1()
                     .border_color(theme.border)
                     .child(div().flex_1().child(Checkbox::new(("home-hub", i)).label(title.clone()).checked(shown).on_click(move |on, _, cx| Self::set_shown(l1.clone(), &k, *on, cx))))
-                    .child(Button::new(("up", i)).ghost().small().icon(IconName::ChevronUp).tooltip(format!("Move {title} up")).disabled(i == 0).on_click(move |_, _, cx| swap(l2.clone(), o1.clone(), i, i - 1, cx)))
-                    .child(Button::new(("down", i)).ghost().small().icon(IconName::ChevronDown).tooltip(format!("Move {title} down")).disabled(i + 1 == n).on_click(move |_, _, cx| swap(l3.clone(), o2.clone(), i, i + 1, cx)))
+                    .child(Button::new(("up", i)).ghost().small().icon(IconName::ChevronUp).named(format!("Move {title} up")).disabled(i == 0).on_click(move |_, _, cx| swap(l2.clone(), o1.clone(), i, i - 1, cx)))
+                    .child(Button::new(("down", i)).ghost().small().icon(IconName::ChevronDown).named(format!("Move {title} down")).disabled(i + 1 == n).on_click(move |_, _, cx| swap(l3.clone(), o2.clone(), i, i + 1, cx)))
             }))
             .child(
                 h_flex()

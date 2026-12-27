@@ -70,10 +70,20 @@ public final class AetherPlaybackEngine: PlaybackEngine {
     public private(set) var subtitle: EngineSubtitle?
     public private(set) var chapters: [EngineChapter] = []
     public private(set) var diagnostics = PatinaCore.EngineDiagnostics()
+    /// How subtitles are drawn (the core's settings and what was changed for this playback).
+    public private(set) var subtitleLook = SubtitleLook()
+    /// Set while the open file is one of several that make up the item. `position` and
+    /// `duration` are the file's; the timeline below is the item's.
+    public private(set) var timeline: EngineTimeline?
     public private(set) var isLive = false
     public private(set) var isAudioOnly = false
     /// True from `load` until `stop`, whatever the item is doing.
     public private(set) var hasItem = false
+
+    /// The playhead, length and buffer on the item's timeline, for the screen.
+    public var itemPosition: Double { position + (timeline?.offsetSeconds ?? 0) }
+    public var itemDuration: Double? { timeline?.totalSeconds ?? duration }
+    public var itemBuffered: Double { bufferedPosition + (timeline?.offsetSeconds ?? 0) }
 
     public var videoAspect: CGFloat? {
         guard let videoSize, videoSize.height > 0 else { return nil }
@@ -123,8 +133,9 @@ public final class AetherPlaybackEngine: PlaybackEngine {
         hasItem = true
         isLive = request.live
         isAudioOnly = request.audioOnly
+        timeline = request.timeline
         position = request.startSeconds
-        duration = request.live ? nil : request.nowPlaying.durationSeconds
+        duration = request.live || request.timeline != nil ? nil : request.nowPlaying.durationSeconds
         bufferedPosition = 0
         allCues = []
         subtitleCues = []
@@ -245,8 +256,16 @@ public final class AetherPlaybackEngine: PlaybackEngine {
         }
     }
 
+    public func setSubtitleLook(_ look: SubtitleLook) {
+        guard look != subtitleLook else { return }
+        subtitleLook = look
+        guard hasItem else { return }
+        sourceTimeTicked(engine.clock.sourceTime)
+    }
+
     public func stop() {
         generation += 1
+        timeline = nil
         request = nil
         itemLoaded = false
         hasItem = false
@@ -281,8 +300,9 @@ public final class AetherPlaybackEngine: PlaybackEngine {
     /// A still of the picture at `seconds` from what the session already holds, for the scrub bubble.
     /// nil when that part is not buffered.
     public func scrubThumbnail(at seconds: Double, maxWidth: Int = 320) async -> CGImage? {
-        guard supportsScrubThumbnails else { return nil }
-        return await engine.scrubThumbnail(atSeconds: seconds, maxWidth: maxWidth)
+        let inFile = seconds - (timeline?.offsetSeconds ?? 0)
+        guard supportsScrubThumbnails, inFile >= 0 else { return nil }
+        return await engine.scrubThumbnail(atSeconds: inFile, maxWidth: maxWidth)
     }
 
     /// Which of the lock screen's next and previous buttons work.
@@ -323,7 +343,7 @@ public final class AetherPlaybackEngine: PlaybackEngine {
             .onMain { [weak self] cues in
                 guard let self else { return }
                 allCues = cues
-                setActiveCues(at: engine.clock.sourceTime)
+                setActiveCues(at: engine.clock.sourceTime - subtitleLook.delaySeconds)
                 assSubtitles.add(cues)
             }
             .store(in: &subscriptions)
@@ -394,7 +414,8 @@ public final class AetherPlaybackEngine: PlaybackEngine {
         emitTime(force: false)
     }
 
-    private func sourceTimeTicked(_ time: Double) {
+    private func sourceTimeTicked(_ sourceTime: Double) {
+        let time = sourceTime - subtitleLook.delaySeconds
         setActiveCues(at: time)
         assSubtitles.setTime(time)
     }

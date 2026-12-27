@@ -114,7 +114,7 @@ jobs:
           fi
           gh release upload "$GITHUB_REF_NAME" "$archive" --clobber
 
-  # The desktop app (crates/desktop, GPUI), as a plain binary archive.
+  # The desktop app (crates/desktop, GPUI), as a plain binary archive and as an installer.
   native:
     name: patina (${{ matrix.target }})
     needs: draft
@@ -138,7 +138,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
+          sudo apt-get install -y libssl-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1 rpm librsvg2-bin
 
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -166,6 +166,27 @@ jobs:
             archive="$name.tar.gz"
           fi
           gh release upload "$GITHUB_REF_NAME" "$archive" --clobber
+
+      # Signed (and on macOS notarized) when the repository has these secrets, unsigned without.
+      - name: Installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.MACOS_CERTIFICATE || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_NOTARY_APPLE_ID: ${{ runner.os == 'macOS' && secrets.MACOS_NOTARY_APPLE_ID || '' }}
+          MACOS_NOTARY_TEAM_ID: ${{ runner.os == 'macOS' && secrets.MACOS_NOTARY_TEAM_ID || '' }}
+          MACOS_NOTARY_PASSWORD: ${{ runner.os == 'macOS' && secrets.MACOS_NOTARY_PASSWORD || '' }}
+          WINDOWS_CERTIFICATE: ${{ runner.os == 'Windows' && secrets.WINDOWS_CERTIFICATE || '' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ runner.os == 'Windows' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
+        run: |
+          built="target/${{ matrix.target }}/release"
+          case "$RUNNER_OS" in
+            Linux) tools/package/linux.sh "$built/patina" "$GITHUB_REF_NAME" dist ;;
+            macOS) brew install librsvg && tools/package/macos.sh "$built/patina" "$GITHUB_REF_NAME" dist ;;
+            Windows) pwsh -File tools/package/windows.ps1 "$built/patina.exe" "$GITHUB_REF_NAME" dist ;;
+          esac
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
 
   checksums:
     name: Checksums

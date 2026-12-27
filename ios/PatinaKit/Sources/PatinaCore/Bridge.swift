@@ -349,6 +349,11 @@ public final class AppState {
         }
     }
 
+    /// A preview picture of what plays, when the server made some.
+    func seekPreview(ms: Int) async -> Data? {
+        await AppState.core?.seekPreview(ms: Int64(ms))
+    }
+
     /// The core's snapshot, read directly (it never fails).
     func snapshotNow() -> Snapshot {
         guard let core = AppState.core else {

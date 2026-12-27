@@ -1,0 +1,1 @@
+{ "budget": 5000000000, "policies": [{ "id": "p1", "account": "alice", "serverId": "mock-machine-0001", "serverName": "Mock", "ratingKey": "2000", "target": "show", "title": "Show", "keep": 3, "deleteWatched": true, "enabled": true }] }

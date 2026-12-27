@@ -25,6 +25,8 @@ public enum Route: Hashable, Sendable {
     case server
     case settings
     case requests
+    /// A screen the core describes (`CoreScreen`): Tonight, Statistics, Storage, ...
+    case screen(id: String)
     case seerr(mediaType: SeerrMediaType, tmdbId: Int)
 
     /// "/item/100" style paths (`PATINA_ROUTE` in debug builds).
@@ -40,6 +42,7 @@ public enum Route: Hashable, Sendable {
         case "seerr":
             guard let type = SeerrMediaType(rawValue: b), parts.count > 3, let id = Int(parts[3]), id > 0 else { return nil }
             return .seerr(mediaType: type, tmdbId: id)
+        case "screen": return b.isEmpty ? nil : .screen(id: b)
         case "search": return .search
         case "pick": return .pick
         case "playlists": return .playlists

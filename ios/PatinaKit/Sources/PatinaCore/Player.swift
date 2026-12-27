@@ -183,6 +183,14 @@ public enum Player {
             var forced: Bool?
             var hearingImpaired: Bool?
             var format: String?
+            /// For a film in several files: this subtitle's file for each of them.
+            var files: [String]?
+        }
+
+        /// One file of a film that comes in several.
+        nonisolated struct Part: Decodable, Sendable {
+            var url: String
+            var durationMs: Int
         }
 
         var title: String?
@@ -192,6 +200,7 @@ public enum Player {
         var audioOnly: Bool?
         var live: Bool?
         var externalSubtitles: [Sidecar]?
+        var parts: [Part]?
     }
 
     /// One entry of the core's playlist.
@@ -203,6 +212,26 @@ public enum Player {
         var hint: Hint?
 
         var sidecars: [Hint.Sidecar] { hint?.externalSubtitles ?? [] }
+        /// The files played as one, when there are several.
+        var parts: [Hint.Part] {
+            guard let parts = hint?.parts, parts.count > 1 else { return [] }
+            return parts
+        }
+
+        /// Where part `index` starts on the item's timeline, in seconds.
+        func offset(of index: Int) -> Double {
+            parts.prefix(index).reduce(0) { $0 + Double($1.durationMs) / 1000 }
+        }
+
+        /// The part that holds `seconds`, and the position inside it.
+        func locate(_ seconds: Double) -> (part: Int, seconds: Double) {
+            guard !parts.isEmpty else { return (0, seconds) }
+            let part = parts.indices.last { offset(of: $0) <= seconds } ?? 0
+            return (part, max(0, seconds - offset(of: part)))
+        }
+
+        /// The length of all parts together, in seconds; `nil` for a single file.
+        var total: Double? { parts.isEmpty ? nil : offset(of: parts.count) }
     }
 
     /// Answers the core's player like mpv, on the app's engine.
@@ -226,6 +255,14 @@ public enum Player {
         private var loadGeneration = 0
         private var tracks: [EngineTrack] = []
         private var chapters: [EngineChapter] = []
+        /// The file of the open entry the engine has, for a film in several.
+        private var part = 0
+        /// The next `loaded` is another part of the same entry, not a new one.
+        private var changingPart = false
+        /// What the subtitle properties (`sub-*`) add up to.
+        private var look = SubtitleLook()
+        /// Every line sent to the core (tests).
+        var onWrite: ((JSONValue) -> Void)?
         /// Events raised while a request is handled go out after its reply, like mpv's.
         private var handling = false
         private var held: [JSONValue] = []
@@ -249,7 +286,9 @@ public enum Player {
                 "loop-file": "no", "loop-playlist": "no", "keep-open": "no", "chapter-list": [], "chapter": nil,
                 "paused-for-cache": false, "cache-buffering-state": nil, "demuxer-cache-duration": nil,
                 "hwdec-current": nil, "frame-drop-count": 0, "decoder-frame-drop-count": 0,
+                "sub-delay": 0, "audio-delay": 0, "sub-scale": 1,
             ]
+            look = SubtitleLook()
             told = [:]
             observed = [:]
         }
@@ -277,6 +316,7 @@ public enum Player {
 
         private func write(_ value: JSONValue) {
             guard let id = conn else { return }
+            onWrite?(value)
             app?.engineReceive(id, value.serialized())
         }
 
@@ -389,6 +429,8 @@ public enum Player {
         private func update(_ prop: String, _ value: JSONValue) {
             props[prop] = value
             tell(prop)
+            // Which track is selected is part of the list.
+            if prop == "aid" || prop == "sid" { update("track-list", trackList()) }
         }
 
         private func get(_ prop: String) throws -> JSONValue {
@@ -405,7 +447,7 @@ public enum Player {
                 default: throw ShimError("property unavailable")
                 }
             }
-            if prop == "time-pos", playing { return .number(engine.positionSeconds) }
+            if prop == "time-pos", playing { return .number(position) }
             guard let value = props[prop] else { throw ShimError("property unavailable") }
             return value
         }
@@ -449,6 +491,12 @@ public enum Player {
                     engine.selectSubtitle(nil)
                     update("sid", false)
                 }
+            case "sub-delay", "sub-scale", "sub-pos", "sub-color", "sub-font", "sub-border-style":
+                styleSubtitles(prop, value)
+                update(prop, value)
+            case "audio-delay":
+                // The engine keeps sound and picture on one clock.
+                throw ShimError("property unavailable")
             default:
                 // keep-open, loop-file, loop-playlist, media-controls, ...: kept and read back.
                 props[prop] = value
@@ -460,12 +508,34 @@ public enum Player {
             update("pause", .bool(paused))
         }
 
+        /// The open entry.
+        private var entry: Entry? { playlist.indices.contains(pos) ? playlist[pos] : nil }
+
+        /// The playhead on the item's timeline.
+        private var position: Double { (entry?.offset(of: part) ?? 0) + engine.positionSeconds }
+
         private func seek(_ amount: Double, relative: Bool) {
-            guard playing else { return }
-            var target = relative ? engine.positionSeconds + amount : amount
-            if let d = engine.durationSeconds, d > 0 { target = min(target, d) }
-            target = max(target, 0)
-            Task { await engine.seek(toSeconds: target) }
+            guard playing, let entry else { return }
+            var target = relative ? position + amount : amount
+            if let d = entry.total ?? engine.durationSeconds, d > 0 { target = min(target, d) }
+            let to = entry.locate(max(target, 0))
+            if to.part != part {
+                openPart(to.part, at: to.seconds)
+            } else {
+                Task { await engine.seek(toSeconds: to.seconds) }
+            }
+        }
+
+        private func styleSubtitles(_ prop: String, _ value: JSONValue) {
+            switch prop {
+            case "sub-delay": look.delaySeconds = value.doubleValue ?? 0
+            case "sub-scale": look.scale = value.doubleValue ?? 1
+            case "sub-pos": look.position = value.doubleValue ?? 100
+            case "sub-color": look.color = value.stringValue
+            case "sub-font": look.font = value.stringValue.flatMap { $0 == "sans-serif" ? nil : $0 }
+            default: look.box = value.stringValue.map { $0 != "outline-and-shadow" }
+            }
+            engine.setSubtitleLook(look)
         }
 
         // MARK: Tracks
@@ -679,6 +749,9 @@ public enum Player {
             pos = index
             update("playlist-pos", .number(Double(index)))
             let entry = playlist[index]
+            let start = entry.locate(entry.start ?? 0)
+            part = start.part
+            changingPart = false
             playing = true
             tracks = []
             chapters = []
@@ -692,15 +765,39 @@ public enum Player {
             update("sid", false)
             event(["event": "start-file", "playlist_entry_id": .number(Double(entry.id))])
             engine.setRemoteQueue(hasPrevious: index > 0, hasNext: index + 1 < playlist.count)
-            guard let url = Shim.url(entry.url) else {
-                failed("Cannot open \(entry.url)", generation)
+            open(entry, at: start.seconds, generation: generation)
+        }
+
+        /// Go on with another file of the open entry; the tracks picked stay picked.
+        private func openPart(_ index: Int, at seconds: Double) {
+            guard let entry else { return }
+            let audio = props["aid"]?.intValue.flatMap { audioIndex(ofTrack: $0) }
+            let subtitle = props["sid"]?.intValue.flatMap { self.subtitle(ofTrack: $0) }
+            part = index
+            changingPart = true
+            loadTask?.cancel()
+            loadGeneration += 1
+            update("time-pos", .number(entry.offset(of: index) + seconds))
+            open(entry, at: seconds, generation: loadGeneration, audio: audio, subtitle: subtitle)
+        }
+
+        /// Hand part `part` of `entry` to the engine.
+        private func open(
+            _ entry: Entry, at seconds: Double, generation: Int, audio: Int? = nil, subtitle: EngineSubtitle? = nil
+        ) {
+            let part = part
+            let text = entry.parts.indices.contains(part) ? entry.parts[part].url : entry.url
+            guard let url = Shim.url(text) else {
+                failed("Cannot open \(text)", generation)
                 return
             }
             let hint = entry.hint
             let load = EngineLoad(
-                url: url, startSeconds: entry.start ?? 0, httpHeaders: url.isFileURL ? [:] : headers,
+                url: url, startSeconds: seconds, httpHeaders: url.isFileURL ? [:] : headers,
+                audioStreamIndex: audio, subtitle: subtitle,
                 externalSubtitles: entry.sidecars.compactMap { s in
-                    URL(string: s.url).map {
+                    let file = s.files.flatMap { $0.indices.contains(part) ? $0[part] : nil } ?? s.url
+                    return Shim.url(file).map {
                         ExternalSubtitle(
                             url: $0, title: s.title ?? "Subtitles", language: s.language, forced: s.forced ?? false,
                             hearingImpaired: s.hearingImpaired ?? false, format: s.format)
@@ -710,7 +807,8 @@ public enum Player {
                 nowPlaying: NowPlayingCard(
                     title: hint?.title ?? entry.title ?? "", subtitle: hint?.subtitle,
                     artwork: hint?.artwork.flatMap(URL.init(string:)),
-                    durationSeconds: hint?.durationMs.map { Double($0) / 1000 }))
+                    durationSeconds: hint?.durationMs.map { Double($0) / 1000 }),
+                timeline: entry.total.map { EngineTimeline(offsetSeconds: entry.offset(of: part), totalSeconds: $0) })
             let engine = engine
             loadTask = Task { [weak self] in
                 do {
@@ -761,7 +859,15 @@ public enum Player {
 
         private func ended() {
             guard playing else { return }
+            if let entry, part + 1 < entry.parts.count {
+                openPart(part + 1, at: 0)
+                return
+            }
             if props["loop-file"]?.stringValue == "inf" || props["loop-file"]?.boolValue == true {
+                if part > 0 {
+                    openPart(0, at: 0)
+                    return
+                }
                 let engine = engine
                 Task {
                     await engine.seek(toSeconds: 0)
@@ -788,9 +894,21 @@ public enum Player {
             case .loaded(let duration, let tracks, let chapters):
                 guard playing else { return }
                 self.tracks = tracks
+                update("track-list", trackList())
+                if changingPart {
+                    // Still the same item to the core: only the picture moved on to its next file.
+                    changingPart = false
+                    let speed = props["speed"]?.doubleValue ?? 1
+                    if speed != 1 { engine.setRate(speed) }
+                    if props["pause"]?.boolValue == true { engine.pause() }
+                    event(["event": "playback-restart"])
+                    return
+                }
+                // The chapters of one file don't cover the others.
+                let chapters = entry?.parts.isEmpty == false ? [] : chapters
                 self.chapters = chapters
                 event(["event": "file-loaded"])
-                update("duration", JSONValue(duration))
+                update("duration", JSONValue(entry?.total ?? duration))
                 update(
                     "chapter-list",
                     .array(chapters.map { ["title": .string($0.title), "time": .number($0.startSeconds)] }))
@@ -798,11 +916,14 @@ public enum Player {
                 let speed = props["speed"]?.doubleValue ?? 1
                 if speed != 1 { engine.setRate(speed) }
                 event(["event": "playback-restart"])
-            case .time(let seconds):
+            case .time(let inPart):
+                guard !changingPart else { return }
+                let seconds = (entry?.offset(of: part) ?? 0) + inPart
                 update("time-pos", .number(seconds))
                 let chapter = chapters.lastIndex { $0.startSeconds <= seconds + 0.25 }
                 update("chapter", JSONValue(chapter))
             case .paused(let paused):
+                guard !changingPart else { return }
                 update("pause", .bool(paused))
             case .diagnostics(let d):
                 update("paused-for-cache", .bool(d.buffering))

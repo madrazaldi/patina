@@ -26,6 +26,7 @@ mod bar;
 mod lyrics;
 mod panel;
 mod queue;
+pub mod video;
 
 pub use bar::now_playing_bar;
 #[allow(unused_imports)]
@@ -194,7 +195,7 @@ pub fn failure_banner(_window: &mut Window, cx: &mut App) -> AnyElement {
                         .child(actions),
                 )
                 .child(
-                    Button::new("fail-dismiss").ghost().small().icon(IconName::X).tooltip("Dismiss").flex_none().on_click(|_, _, cx| {
+                    Button::new("fail-dismiss").ghost().small().icon(IconName::X).named("Dismiss").flex_none().on_click(|_, _, cx| {
                         let app = core(cx);
                         failure::clear(&app);
                     }),
@@ -282,7 +283,22 @@ mod tests {
     use patina_core::lyrics::Line;
 
     fn state() -> PlaybackState {
-        PlaybackState { volume: 100., muted: false, speed: 1., repeat: Repeat::Off, sleep: None, chapters: vec![], chapter: None, diagnostics: Diagnostics::default() }
+        PlaybackState {
+            volume: 100.,
+            muted: false,
+            speed: 1.,
+            repeat: Repeat::Off,
+            sleep: None,
+            chapters: vec![],
+            chapter: None,
+            diagnostics: Diagnostics::default(),
+            tracks: vec![],
+            subtitle_delay: 0.,
+            audio_delay: 0.,
+            subtitle_scale: 100,
+            pause: None,
+            advice: None,
+        }
     }
 
     #[test]

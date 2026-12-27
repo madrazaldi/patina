@@ -151,6 +151,8 @@ pub enum Msg {
     LiveTv(bool),
     /// The mpv check for the Settings screen.
     Probe(Result<String, String>),
+    /// An action of the core finished.
+    Acted(Result<patina_core::screens::Outcome, String>),
     Core(CoreEvent),
 }
 
@@ -258,6 +260,8 @@ pub struct App {
     /// Tracks to append once the play queue of `.0` (a rating key) is running.
     queue_after: Option<(String, Vec<Metadata>)>,
     pub downloads: Vec<Download>,
+    /// Watch progress the servers have not been told yet.
+    pub waiting: Vec<patina_core::offline::Waiting>,
     /// A saved view being looked up; replaced, and so aborted, by the next one.
     view_task: crate::tui::task::TaskSlot,
 
@@ -333,6 +337,7 @@ impl App {
             lyrics: None,
             queue_after: None,
             downloads: downloads::list(&core),
+            waiting: patina_core::offline::queue(&core),
             view_task: crate::tui::task::TaskSlot::default(),
             inspector_scroll: 0,
             last_selected: None,
@@ -398,7 +403,16 @@ impl App {
         self.load_watchlist_guids();
         self.check_live_tv();
         self.after_selection_change();
+        if patina_core::screens::wants_setup(&self.core) {
+            self.open_screen("setup");
+        }
         self.offer_resume();
+        let core = self.core.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(u)) = patina_core::updates::check(&core, false).await {
+                core.toast(format!("Patina {} is available; see Diagnostics", u.version));
+            }
+        });
     }
 
     fn load_watchlist_guids(&self) {
@@ -562,6 +576,7 @@ impl App {
                     self.rebuild_root();
                 }
             }
+            Msg::Acted(result) => self.on_acted(result),
             Msg::Probe(result) => {
                 self.mpv_probe = Some(result);
                 self.refresh_local(&Source::Settings);
@@ -836,6 +851,7 @@ impl App {
                 }
                 self.refresh_local(&Source::Downloads);
             }
+            CoreEvent::SyncQueue(list) => self.waiting = list,
             CoreEvent::SessionsChanged => {
                 for idx in 1..self.columns.len() {
                     if self.columns[idx].is_sessions() && !self.columns[idx].loading {

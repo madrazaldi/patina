@@ -1,0 +1,14 @@
+[
+  {
+    "id": "done-1", "serverId": "mock-machine-0001", "serverName": "Mock",
+    "item": { "ratingKey": "101", "key": "/library/metadata/101", "type": "movie", "title": "Kept", "year": 2020, "duration": 5000000 },
+    "file": "FILES/Kept.mkv", "poster": null, "size": 10, "received": 10, "state": "done", "error": null, "addedAt": 1700000000,
+    "account": "alice", "validator": "\"abc\"", "sourceKey": "/library/parts/101/file.mkv", "policy": null
+  },
+  {
+    "id": "paused-1", "serverId": "mock-machine-0001", "serverName": "Mock",
+    "item": { "ratingKey": "102", "key": "/library/metadata/102", "type": "movie", "title": "Halfway", "duration": 5000000 },
+    "file": null, "poster": null, "size": 100, "received": 40, "state": "paused", "error": null, "addedAt": 1700000001,
+    "account": "alice"
+  }
+]

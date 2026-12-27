@@ -276,6 +276,7 @@ async fn mpv_worker() {
         validator: None,
         source_key: None,
         policy: None,
+        ..Default::default()
     };
     let mut next = d.clone();
     next.id = "mock:alice:next".into();
@@ -565,7 +566,7 @@ fn mpv_transcode_gets_the_automatic_track_choice() {
     let saved = lines.iter().position(|l| {
         l.contains("\"what\": \"select_streams\"") && l.contains("\"audioStreamID\": \"1012\"") && l.contains("\"subtitleStreamID\": \"0\"")
     });
-    let transcode = lines.iter().position(|l| l.contains("/video/:/transcode/universal/start.m3u8"));
+    let transcode = lines.iter().position(|l| l.contains("\"what\": \"transcode start\""));
     assert!(transcode.is_some(), "the transcoder was never asked:\n{events}");
     assert!(saved.is_some_and(|s| Some(s) < transcode), "the automatic choice was not saved before transcoding:\n{events}");
 }
@@ -596,7 +597,7 @@ async fn transcode_tracks_worker() {
     prefs::save(&app, None, None, rules).unwrap();
     let item = server.metadata("101", MetadataOptions::default()).await.unwrap().unwrap();
     player::play(app.clone(), PlayRequest { item, resume: false, quality: Some("20m-1080".into()), ..Default::default() });
-    // The mock has no transcoder, so mpv gives up; what matters is what was saved first.
+    // What matters is what was saved before the transcode was asked for.
     wait_for("playback to start", Duration::from_secs(10), || player::is_active(&app)).await;
     wait_for("playback to end", Duration::from_secs(30), || !player::is_active(&app)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;

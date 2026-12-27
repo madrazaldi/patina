@@ -135,6 +135,16 @@ pub fn item_menu(menu: PopupMenu, item: &Metadata, _window: &mut Window, cx: &mu
         menu = menu.separator();
     }
 
+    for a in patina_core::screens::item_actions(&core(cx), item) {
+        let icon = match a.id.split(':').next() {
+            Some("play-best") => IconName::Sparkles,
+            Some("open") => IconName::Layers,
+            Some("random-episode") => IconName::Dices,
+            _ => IconName::ThumbsDown,
+        };
+        menu = menu.item(entry(a.label.clone(), icon, move |window, cx| crate::pages::screen::run(&a, window, cx)));
+    }
+
     if matches!(kind.as_str(), "episode" | "track")
         && let Some(show) = item.grandparent_rating_key.clone()
     {

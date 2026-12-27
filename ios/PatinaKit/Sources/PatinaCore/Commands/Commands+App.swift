@@ -8,6 +8,8 @@ extension Commands {
     public struct AppSettings: Sendable, Equatable {
         public var player: PlayerSettings
         public var ui: UiSettings
+        /// `system`, `on` or `off`.
+        public var reduceMotion = "system"
     }
 
     public static func snapshot(_ app: AppState) -> Snapshot {
@@ -22,7 +24,8 @@ extension Commands {
         let s = (try? app.callNow("settings", as: JSONValue.self)) ?? .null
         return AppSettings(
             player: (try? PlayerSettings(json: s["player"] ?? .null)) ?? PlayerSettings(),
-            ui: (try? UiSettings(json: s["ui"] ?? .null)) ?? UiSettings())
+            ui: (try? UiSettings(json: s["ui"] ?? .null)) ?? UiSettings(),
+            reduceMotion: s["app"]?["reduce_motion"]?.stringValue ?? "system")
     }
 
     /// Change some player settings: `player` holds the changed keys (`["continuous": false]`).

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Patina
+GenericName=Plex client
+Comment=Browse and play your Plex libraries in mpv
+Exec=patina
+Icon=patina
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=plex;mpv;movies;tv;music;
+StartupWMClass=patina

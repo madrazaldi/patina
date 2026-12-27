@@ -174,7 +174,7 @@ impl Children {
                             })
                             .child(
                                 div().absolute().bottom(px(10.)).left_2().invisible().group_hover(group.clone(), |s| s.visible()).child(
-                                    Button::new(("play", i)).primary().small().rounded_full().icon(IconName::Play).tooltip("Play").on_click(move |_, _, cx| {
+                                    Button::new(("play", i)).primary().small().rounded_full().icon(IconName::Play).named("Play").on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         actions::play(&play, cx);
                                     }),
@@ -263,7 +263,7 @@ impl Children {
                     .when(editable, |d| {
                         d.child(
                             div().absolute().top(px(6.)).right(px(6.)).invisible().group_hover(group.clone(), |s| s.visible()).child(
-                                Button::new(("remove", i)).ghost().xsmall().icon(IconName::X).bg(theme.background.opacity(0.8)).tooltip("Remove from collection").on_click(cx.listener(
+                                Button::new(("remove", i)).ghost().xsmall().icon(IconName::X).bg(theme.background.opacity(0.8)).named("Remove from collection").on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.remove(i, cx);

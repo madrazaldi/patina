@@ -19,6 +19,8 @@ const MAX_ENTRIES: usize = 100_000;
 pub enum Source {
     /// The root navigation column.
     Root,
+    /// A screen the core describes (statistics, storage, all servers, ...), by its address.
+    Screen(String),
     /// Items handed over when the column opens (search results, hub contents).
     Static,
     /// A server listing; big ones load in pages.
@@ -72,6 +74,8 @@ pub enum Group {
     Activity,
     LiveTv,
     Server,
+    /// Every server together, suggestions and what you watch.
+    Discover,
 }
 
 impl Source {
@@ -245,10 +249,13 @@ pub fn is_paged(path: &str) -> bool {
 /// Load a source. Paged listings report each page through `page(items,
 /// append, total)` when `progressive`, before the full result is returned.
 pub async fn fetch(core: &AppState, source: &Source, progressive: bool, page: &mut (dyn FnMut(Vec<Item>, bool, Option<usize>) + Send)) -> anyhow::Result<Vec<Item>> {
+    if let Source::Screen(id) = source {
+        return Ok(rows::screen(patina_core::screens::load(core, id).await?));
+    }
     let server = core.server()?;
     let now = chrono::Utc::now().timestamp();
     match source {
-        Source::Root | Source::Static | Source::Search | Source::Group(_) | Source::Downloads | Source::Settings | Source::ServerLibraries | Source::Pick => Ok(Vec::new()),
+        Source::Root | Source::Screen(_) | Source::Static | Source::Search | Source::Group(_) | Source::Downloads | Source::Settings | Source::ServerLibraries | Source::Pick => Ok(Vec::new()),
         Source::Remote { server: id, path } => {
             let on = patina_core::servers::server_for(core, Some(id)).await?;
             let mut items = Item::listing(on.fetch(path, &Params::new()).await?);
@@ -257,7 +264,7 @@ pub async fn fetch(core: &AppState, source: &Source, progressive: bool, page: &m
             }
             Ok(items)
         }
-        Source::Home => Ok(hubs(server.home_hubs(20).await?)),
+        Source::Home => Ok(hubs(patina_core::unified::home(core).await?)),
         Source::Hub(key) => paged(&server, key, progressive, page).await,
         Source::Sessions => Ok(server.sessions().await?.into_iter().map(Item::from).collect()),
         Source::History(pages) => history(core, *pages).await,

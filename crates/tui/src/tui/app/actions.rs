@@ -251,6 +251,7 @@ impl App {
                 }
             }
             InputPurpose::TwoFactor { login, password } => self.password_sign_in(login, password, value),
+            InputPurpose::Field(key) => self.save_field(&key, value.into()),
             InputPurpose::Setting(key) => self.save_setting(key, Some(value)),
             InputPurpose::Pick(field) => self.pick_submit(field, &value),
             InputPurpose::Auto { field, show } => self.save_auto(field, show, value),
@@ -333,6 +334,7 @@ impl App {
                 let path = format!("/playlists/{playlist_id}/items");
                 self.server_op(Refresh::Paths(vec![path, PLAYLISTS.into()]), "Playlist cleared", move |s| async move { s.clear_playlist(&playlist_id).await })
             }
+            ConfirmAction::Do(id) => self.act(id),
             ConfirmAction::RemoveDownload { id } => downloads::remove(&self.core, &id),
             ConfirmAction::ClearAuto { show } => self.clear_auto(show),
             ConfirmAction::StopKeeping { id, delete_files } => self.stop_keeping(&id, delete_files),

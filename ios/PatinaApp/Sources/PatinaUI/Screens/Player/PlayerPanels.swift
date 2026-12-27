@@ -9,6 +9,8 @@ import SwiftUI
 
 enum PlayerPanel: String, Identifiable {
     case queue, chapters
+    /// Tracks, timing, subtitle size, speed and statistics, as every front end has them.
+    case playing
     var id: String { rawValue }
 }
 
@@ -20,6 +22,7 @@ struct PlayerPanelSheet: View {
             switch panel {
             case .queue: QueuePanel()
             case .chapters: ChaptersPanel()
+            case .playing: CoreScreenView(id: "playing").toolbarTitleDisplayMode(.inline)
             }
         }
         .presentationDetents([.medium, .large])

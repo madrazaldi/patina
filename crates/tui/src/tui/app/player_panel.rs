@@ -64,6 +64,13 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => cursor = last,
             KeyCode::Enter if chapters > 0 => self.tune(Tune::Chapter { index: cursor }),
             KeyCode::Char('r') => self.tune(Tune::CycleRepeat),
+            // Tracks, timing, subtitle size and statistics are a screen of their own.
+            KeyCode::Char('o') => {
+                self.open_screen("playing");
+                return None;
+            }
+            KeyCode::Char('S') => self.tune(Tune::Stats),
+            KeyCode::Char('c') => self.tune(if self.playback.as_ref().is_some_and(|p| p.advice.is_some()) { Tune::AcceptAdvice } else { Tune::Continue }),
             KeyCode::Char('Q') => {
                 self.open_queue();
                 return self.modal.take();

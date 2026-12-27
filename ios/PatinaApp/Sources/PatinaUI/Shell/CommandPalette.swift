@@ -151,6 +151,9 @@ struct CommandPalette: View {
         }
         go("home", "Home", "house", .home)
         go("pick", "Pick Something to Watch", "dice", .pick, "random choose decide movie night surprise me what to watch", group: "Actions")
+        for e in store.menu.entries {
+            go("screen:\(e.id)", e.title, Destination.icon(screen: e.id), .screen(id: e.id), e.about, group: "Discover")
+        }
         go("playlists", "Playlists", "music.note.list", .playlists)
         if store.hasTv { go("watchlist", "Watchlist", "bookmark", .watchlist, "plex discover bookmarks") }
         if store.liveTv { go("livetv", "Live TV", "dot.radiowaves.left.and.right", .livetv, "dvr channels guide") }

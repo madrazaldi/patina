@@ -276,7 +276,7 @@ pub fn request_row(r: &SeerrRequest, can: Option<SeerrCan>, linked: bool, first:
             .ghost()
             .small()
             .icon(icon)
-            .tooltip(tip)
+            .named(tip)
             .disabled(busy)
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();

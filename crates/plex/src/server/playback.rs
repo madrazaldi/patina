@@ -96,7 +96,7 @@ impl PlexServer {
         self.empty(Method::GET, "/:/timeline", &p).await
     }
 
-    fn transcode_params(&self, path: &str, o: &TranscodeOptions) -> Params {
+    pub(super) fn transcode_params(&self, path: &str, o: &TranscodeOptions) -> Params {
         let info = self.client_info();
         Params::new()
             .set("path", path)

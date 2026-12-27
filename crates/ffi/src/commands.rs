@@ -3,7 +3,7 @@
 //! are camelCase JSON; results are what the core serializes.
 
 use anyhow::{Context, Result, anyhow, bail};
-use patina_core::ops;
+use patina_core::{cache, form, network, offline, ops, screens, unified};
 use patina_core::{AppState, controls, downloads, failure, livetv, lyrics, player, prefs, seerr, servers, session, smart, tracks, undo};
 use patina_plex::{LibraryQuery, MetadataOptions, Params};
 use serde::Serialize;
@@ -67,7 +67,7 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
         "info" => to(ops::setup::info()),
         "settings" => {
             let s = app.settings();
-            Ok(json!({ "player": s.player, "ui": s.ui }))
+            Ok(json!({ "player": s.player, "ui": s.ui, "app": s.app }))
         }
         "set_player_settings" => {
             let patch: Value = a.get("player")?;
@@ -129,7 +129,7 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
         },
 
         // Browsing
-        "home_hubs" => to(app.server()?.home_hubs(20).await?),
+        "home_hubs" => to(unified::home(app).await?),
         "section_hubs" => to(app.server()?.section_hubs(&a.s("id")?, 18).await?),
         "section_sorts" => to(app.server()?.section_sorts(&a.s("id")?).await?),
         "section_filter_values" => {
@@ -540,9 +540,29 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
             NONE
         }
 
+        // Screens and settings every front end shares (see `patina_core::screens` and `form`)
+        "screen_menu" => to(json!({
+            "entries": screens::MENU.iter().map(|(id, title, about)| json!({ "id": id, "title": title, "about": about })).collect::<Vec<_>>(),
+            "setup": screens::wants_setup(app),
+            "offline": cache::available(app),
+        })),
+        "screen" => to(screens::load(app, &a.s("id")?).await?),
+        "screen_act" => to(screens::act(app, &a.s("id")?).await?),
+        "item_actions" => to(screens::item_actions(app, &a.get("item")?)),
+        "form" => to(form::groups(app)),
+        "set_form" => {
+            form::set(app, &a.s("key")?, a.or("value", Value::Null)?)?;
+            NONE
+        }
+        "set_link" => {
+            network::set_link(app, a.get("link")?);
+            NONE
+        }
+        "sync_queue" => to(offline::queue(app)),
+
         // Downloads
         "downloads" => to(downloads::list(app)),
-        "download" => to(downloads::enqueue(app, &a.s("ratingKey")?).await?),
+        "download" => to(downloads::enqueue_with(app, a.os("server")?.as_deref(), &a.s("ratingKey")?, a.or("options", downloads::Options::default())?).await?),
         "remove_download" => {
             downloads::remove(app, &a.s("id")?);
             NONE

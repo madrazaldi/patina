@@ -8,7 +8,7 @@ use crate::tui::app::{LYRICS_HOLD, active_line, playing_lines, up_next};
 pub(super) fn bar_height(app: &App) -> u16 {
     match &app.now_playing {
         None => 0,
-        Some(np) if prompt(app, np).is_some() => 3,
+        Some(np) if waiting(app).is_some() || prompt(app, np).is_some() => 3,
         Some(_) => 2,
     }
 }
@@ -18,13 +18,39 @@ fn prompt(app: &App, np: &NowPlaying) -> Option<Metadata> {
     (np.ending && !np.stop_after).then(|| up_next(np, app.queue.as_ref())).flatten()
 }
 
+/// An intermission, the countdown to the next episode, or a suggestion to switch copies:
+/// a label, what it is about and the keys that answer it.
+fn waiting(app: &App) -> Option<(&'static str, String, &'static str)> {
+    let p = app.playback.as_ref()?;
+    if let Some(a) = &p.advice {
+        return Some((" Keeps stopping ", format!("{} · {}", a.title, a.detail), "V c switch  V o more "));
+    }
+    let w = p.pause.as_ref()?;
+    let left = w.until_ms.map(|t| format!(" in {}", format::clock_ms((t - now_ms()).max(0)))).unwrap_or_default();
+    let label = if w.kind == "intermission" { " Intermission " } else { " Up next " };
+    Some((label, format!("{}{left}", w.title), "V c continue  X stop "))
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
 pub(super) fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let Some(np) = &app.now_playing else { return };
     let dim = Style::default().fg(theme.dim);
     let accent = Style::default().fg(theme.accent);
     let width = area.width as usize;
     let mut lines = Vec::new();
-    if let Some(next) = prompt(app, np) {
+    if let Some((label, what, keys)) = waiting(app) {
+        let what = format!(" {}", truncate(&what, width.saturating_sub(keys.width() + label.width() + 2)));
+        let pad = width.saturating_sub(what.width() + keys.width() + label.width());
+        lines.push(Line::from(vec![
+            Span::styled(label, Style::default().bg(theme.accent).fg(Color::Black).bold()),
+            Span::raw(what),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(keys, dim),
+        ]));
+    } else if let Some(next) = prompt(app, np) {
         let (t, s) = playing_lines(&next);
         let what = if s.is_empty() { t } else { format!("{t} · {s}") };
         let keys = "> play now  E stop after this ";
@@ -296,7 +322,7 @@ pub(super) fn draw_player(f: &mut Frame, app: &App, cursor: usize, theme: &Theme
         }
     }
     let block = modal_block(Line::from(vec![Span::styled(" Player ", head), Span::styled(format!("· {} ", truncate(np.item.title(), 36)), dim)]), theme)
-        .title_bottom(Line::from(Span::styled(" 9/0 vol · M mute · {/} speed · r repeat · Z sleep · esc ", dim)));
+        .title_bottom(Line::from(Span::styled(" 9/0 vol · M mute · {/} speed · r repeat · Z sleep · o more · esc ", dim)));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

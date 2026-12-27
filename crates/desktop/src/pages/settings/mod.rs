@@ -24,6 +24,7 @@ use crate::theme;
 use crate::widgets;
 
 mod cards;
+mod shared;
 
 // Automatic playback rules ---------------------------------------------------------
 
@@ -559,19 +560,20 @@ fn sign_out(cx: &mut App) {
 }
 
 impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = store(cx).read(cx).settings.player.clone();
         let path = store(cx).read(cx).info.config_path.clone();
         widgets::page("settings").child(
             v_flex()
                 .w_full()
                 .max_w(px(960.))
-                .child(widgets::page_head("Settings", Some(format!("Saved to {path}").into()), None, cx))
+                .child(widgets::page_head("Settings", Some(format!("Saved to {path}").into()), Some(shared::links().into_any_element()), cx))
                 .child(
                     v_flex()
                         .gap_6()
                         .child(self.player_card(&p, cx))
                         .child(self.rules_card(cx))
+                        .children(shared::cards(window, cx))
                         .child(self.appearance_card(cx))
                         .child(self.seerr_card(cx))
                         .child(self.account_card(cx)),
@@ -597,6 +599,7 @@ mod tests {
             resolution: Some(Resolution::Fhd),
             codec: Some("hevc".into()),
             hdr: Some(HdrMode::Avoid),
+            speed: None,
         };
         assert_eq!(summary(&r), "eng audio · subtitles (ja) · prefer forced · skip commentary · 1080p · hevc · SDR");
         let r = Rules { subtitles: Some(SubtitleMode::Foreign), resolution: Some(Resolution::Uhd), ..Rules::default() };

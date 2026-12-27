@@ -303,7 +303,7 @@ impl App {
                     Some(Modal::Menu(m))
                 } else if enter {
                     if let Some(row) = m.rows.get(m.cursor) {
-                        self.run_menu(row.0);
+                        self.run_menu(row.0.clone());
                     }
                     return;
                 } else if esc {
@@ -476,6 +476,12 @@ impl App {
             }
             Modal::Pick(p) if matches!(p.kind, PickKind::Views) && key.code == KeyCode::Char('x') => {
                 self.forget_view(p);
+                return;
+            }
+            Modal::Pick(p) if matches!(p.kind, PickKind::Views) && key.code == KeyCode::Char('H') => {
+                if let Some((PickEntry::View(v), _)) = p.rows.get(p.cursor) {
+                    self.act(format!("home-row:{}", v.id));
+                }
                 return;
             }
             Modal::Pick(mut p) => {

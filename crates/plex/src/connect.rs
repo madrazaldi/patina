@@ -56,7 +56,8 @@ pub async fn connect_resource(tv: &PlexTv, resource: &Resource) -> Result<PlexSe
     let token = resource
         .access_token
         .clone()
-        .or_else(|| tv.token().map(str::to_string))
+        // Only the account's own servers may see its plex.tv token, never a friend's.
+        .or_else(|| tv.token().filter(|_| resource.owned).map(str::to_string))
         .ok_or(Error::Unauthorized)?;
     let candidates = ConnectionCandidate::candidates(resource);
     if candidates.is_empty() {

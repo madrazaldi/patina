@@ -40,6 +40,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("E", "stop after this (when Up next shows: > plays it now)"),
     ("Y", "lyrics of the playing track (enter seeks to a line)"),
     ("V", "player panel: chapters, diagnostics; after a failure: retry"),
+    ("V o", "tracks, subtitle timing and size, speed for the show, statistics"),
+    ("V c", "continue after an intermission, or take the suggested version"),
     ("9 / 0", "volume down / up 5%"),
     ("M", "mute / unmute"),
     ("{ / }", "playback speed down / up 0.25x"),

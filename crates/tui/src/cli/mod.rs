@@ -9,7 +9,7 @@ use patina_core::ops::pick::{self, PickKind, PickQuery};
 use patina_core::ops::{self, lists, xsearch};
 use patina_core::player::{self, PlayRequest};
 use patina_core::state::{ServerView, Stage};
-use patina_core::{AppState, CoreEvent, EventSink, config, downloads, prefs, session, smart};
+use patina_core::{AppState, CoreEvent, EventSink, config, diagnostics, downloads, prefs, recommend, screens, session, smart};
 use patina_plex::{MetadataOptions, Params};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -221,6 +221,25 @@ pub async fn run(command: Command) -> Result<()> {
             }
             return Ok(());
         }
+        // Works without a server too: finding out why it can't be reached is the point.
+        Command::Doctor { report, out } => {
+            tokio::spawn(session::restore(core.clone()));
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(20), cx.settle()).await;
+            return doctor(&core, report, out).await;
+        }
+        Command::Show { screen: None, out } => {
+            if out.json {
+                println!("{}", serde_json::to_string_pretty(screens::MENU)?);
+            }
+            for (id, title, what) in screens::MENU.iter().filter(|_| !out.json) {
+                println!("{id:<20} {title}: {what}");
+            }
+            return Ok(());
+        }
+        Command::Downloads { action: Some(DownloadsAction::Sync { retry: false }), out } => {
+            show(&screens::load(&core, "sync").await?, out)?;
+            return Ok(());
+        }
         Command::Logout => {
             session::sign_out(&core);
             println!("Signed out.");
@@ -414,14 +433,24 @@ pub async fn run(command: Command) -> Result<()> {
             }
             println!("✓ {} {} your watchlist", item.title(), if on { "added to" } else { "removed from" });
         }
-        Command::Play { rating_key, from_start, shuffle, quality } => {
+        Command::Play { rating_key, from_start, shuffle, quality, recommended } => {
             let quality = match quality {
                 Some(q) => Some(config::quality(&q).ok_or_else(|| anyhow!("unknown quality {q:?}"))?.id.to_string()),
                 None => None,
             };
             let opts = MetadataOptions { on_deck: true, ..Default::default() };
             let item = server.metadata(&rating_key, opts).await?.ok_or_else(|| anyhow!("no item {rating_key}"))?;
-            player::play(core.clone(), PlayRequest { item, resume: !from_start, shuffle, quality, ..Default::default() });
+            if recommended {
+                let best = recommend::choices(&core, &item).await.into_iter().next().ok_or_else(|| anyhow!("no server has a playable copy"))?;
+                println!("{}: {}", best.title, best.reasons.join(", "));
+                let mut request = best.request_for(&item);
+                if from_start {
+                    (request.resume, request.start_offset_ms) = (false, None);
+                }
+                player::play(core.clone(), request);
+            } else {
+                player::play(core.clone(), PlayRequest { item, resume: !from_start, shuffle, quality, ..Default::default() });
+            }
             play_until_stopped(&mut cx).await?;
         }
         Command::Resume => {
@@ -455,6 +484,23 @@ pub async fn run(command: Command) -> Result<()> {
                 println!("✓ scanning {}", s.title());
             }
         }
+        Command::Show { screen: Some(id), out } => show(&screens::load(&core, &id).await?, out)?,
+        Command::Downloads { action: Some(DownloadsAction::Add { rating_key, quality, version }), .. } => {
+            let options = downloads::Options { media_index: version, quality, now: true, ..Default::default() };
+            let ids = downloads::enqueue_ids(&core, None, &rating_key, options).await?;
+            println!("  {} queued", ids.len());
+            let mine = |d: &downloads::Download| ids.contains(&d.id);
+            wait_for_downloads(&core, mine).await;
+            let failed = downloads::list(&core).iter().filter(|d| mine(d) && d.state == downloads::State::Failed).count();
+            if failed > 0 {
+                bail!("{failed} download(s) failed; see `patina-tui downloads`");
+            }
+        }
+        Command::Downloads { action: Some(DownloadsAction::Sync { .. }), .. } => {
+            patina_core::offline::retry(&core).await?;
+            let left = patina_core::offline::waiting(&core);
+            println!("{}", if left == 0 { "✓ everything is synced".to_string() } else { format!("  {left} still waiting") });
+        }
         Command::Downloads { action: Some(DownloadsAction::Policy { action, out }), .. } => policy(&core, action, out).await?,
         Command::Prefs { action, show, out } => prefs_command(&core, action, show, out).await?,
         Command::Url { rating_key } => {
@@ -462,7 +508,57 @@ pub async fn run(command: Command) -> Result<()> {
             let part = Item::from(item).primary_part().and_then(|p| p.key.clone()).ok_or_else(|| anyhow!("no media"))?;
             println!("{}", server.part_url(&part, false)?);
         }
-        Command::Login { .. } | Command::Logout | Command::ConfigPath | Command::Downloads { action: None, .. } => unreachable!(),
+        Command::Login { .. } | Command::Logout | Command::ConfigPath | Command::Doctor { .. } | Command::Show { screen: None, .. } | Command::Downloads { action: None, .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Run the checks; an error when one of them found something broken.
+async fn doctor(core: &AppState, report: bool, out: Output) -> Result<()> {
+    let checks = diagnostics::doctor(core).await;
+    if out.json {
+        println!("{}", serde_json::to_string_pretty(&checks)?);
+    }
+    for c in checks.iter().filter(|_| !out.json) {
+        let mark = match c.verdict {
+            diagnostics::Verdict::Good => "✓",
+            diagnostics::Verdict::Warning => "!",
+            diagnostics::Verdict::Bad => "✗",
+        };
+        println!("{mark} {}: {}", c.name, c.detail);
+        for step in &c.steps {
+            println!("    {step}");
+        }
+    }
+    if report {
+        println!("Report saved to {}", diagnostics::export(core).await?.display());
+    }
+    let bad = checks.iter().filter(|c| c.verdict == diagnostics::Verdict::Bad).count();
+    if bad > 0 {
+        bail!("{bad} check(s) failed");
+    }
+    Ok(())
+}
+
+/// Print a screen the core describes.
+fn show(s: &screens::Screen, out: Output) -> Result<()> {
+    if out.json {
+        println!("{}", serde_json::to_string_pretty(s)?);
+        return Ok(());
+    }
+    println!("{}{}", s.title, s.subtitle.as_ref().map(|t| format!(" ({t})")).unwrap_or_default());
+    for section in &s.sections {
+        println!("\n{}", section.title);
+        match &section.body {
+            screens::Body::Shelf { cards, .. } => cards.iter().for_each(|c| println!("{}  [{}]", row(&Item::from(c.item.clone())), c.note)),
+            screens::Body::Rows(rows) => {
+                for r in rows {
+                    println!("  {:<40} {:<14} {}", r.label, r.value, r.detail.replace('\n', "\n    "));
+                }
+            }
+            screens::Body::Bars(bars) => bars.iter().for_each(|b| println!("  {:<10} {} h", b.label, b.hours)),
+            screens::Body::Days(days) => println!("  {:.1} h over {} days", days.iter().map(|d| d.hours).sum::<f64>(), days.len()),
+        }
     }
     Ok(())
 }
@@ -554,7 +650,7 @@ async fn policy(core: &AppState, action: Option<PolicyAction>, out: Output) -> R
         Some(PolicyAction::Run { wait }) => {
             report(&smart::reconcile(core).await?, out)?;
             if wait {
-                wait_for_downloads(core).await;
+                wait_for_downloads(core, |_| true).await;
             }
         }
     }
@@ -575,10 +671,10 @@ fn report(r: &smart::Report, out: Output) -> Result<()> {
 }
 
 /// Stay while downloads are queued or running.
-async fn wait_for_downloads(core: &patina_core::state::AppState) {
+async fn wait_for_downloads(core: &patina_core::state::AppState, which: impl Fn(&downloads::Download) -> bool) {
     let mut last = String::new();
     loop {
-        let busy = downloads::list(core).iter().filter(|d| matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
+        let busy = downloads::list(core).iter().filter(|d| which(d) && matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
         if busy == 0 {
             return;
         }

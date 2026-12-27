@@ -52,7 +52,7 @@ impl Repeat {
 pub const SLEEP_PRESETS: [u32; 5] = [15, 30, 45, 60, 90];
 
 /// A change to the running player.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Tune {
     /// Volume in percent (0 to 130).
@@ -73,6 +73,26 @@ pub enum Tune {
     SleepEndOfItem,
     /// Off, then each of [`SLEEP_PRESETS`], then the end of the item, then off.
     CycleSleep,
+    /// Play this audio track, by its id in [`PlaybackState::tracks`].
+    Audio { id: i64 },
+    /// Show this subtitle track; `None` turns subtitles off.
+    Subtitle { id: Option<i64> },
+    /// Seconds subtitles are shown later (or, negative, earlier).
+    SubtitleDelay { seconds: f64 },
+    AudioDelay { seconds: f64 },
+    /// Subtitle size in percent of normal, for this playback.
+    SubtitleScale { percent: u32 },
+    /// Apply the subtitle style in the settings again after it changed.
+    SubtitleStyle,
+    /// mpv's own statistics overlay (external mpv only).
+    Stats,
+    /// Start the episodes of this show at the current speed from now on.
+    RememberSpeed,
+    /// End the intermission or the countdown to the next episode.
+    Continue,
+    /// Switch to the copy that was suggested because playback kept stopping.
+    AcceptAdvice,
+    DismissAdvice,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -115,6 +135,49 @@ pub struct Diagnostics {
     pub connection: Option<ConnectionInfo>,
     /// Where playback restarted from a local checkpoint after the connection failed, if it did.
     pub recovered_from_ms: Option<i64>,
+    /// "1920×1080".
+    pub video_size: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub fps: Option<f64>,
+    /// Kilobits per second right now.
+    pub video_kbps: Option<i64>,
+    pub audio_kbps: Option<i64>,
+    /// HDR transfer function when the picture is HDR ("pq", "hlg").
+    pub hdr: Option<String>,
+    /// Times playback stopped to buffer in this item.
+    pub stalls: u32,
+}
+
+/// An audio or subtitle track of the playing file.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackView {
+    pub id: i64,
+    /// `audio` or `sub`.
+    pub kind: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// Playback waits before the next episode.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pause {
+    /// `upNext` (a countdown) or `intermission`.
+    pub kind: String,
+    /// What plays next.
+    pub title: String,
+    /// When it goes on by itself (ms since the epoch); `None` waits for you.
+    pub until_ms: Option<i64>,
+}
+
+/// Something better to play, offered when this copy keeps stopping to buffer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Advice {
+    pub title: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -139,6 +202,14 @@ pub struct PlaybackState {
     /// Index into `chapters` of the playing chapter.
     pub chapter: Option<usize>,
     pub diagnostics: Diagnostics,
+    pub tracks: Vec<TrackView>,
+    /// Seconds.
+    pub subtitle_delay: f64,
+    pub audio_delay: f64,
+    /// Percent of normal.
+    pub subtitle_scale: u32,
+    pub pause: Option<Pause>,
+    pub advice: Option<Advice>,
 }
 
 // Process-wide settings ---------------------------------------------------------
@@ -176,7 +247,7 @@ impl Default for Service {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default()
 }
 
@@ -279,6 +350,18 @@ pub async fn apply(app: &AppState, mpv: &Mpv, cmd: Tune) -> Result<()> {
             };
             set_sleep(app, next);
         }
+        Tune::Audio { id } => mpv.set_property("aid", id).await?,
+        Tune::Subtitle { id: Some(id) } => mpv.set_property("sid", id).await?,
+        Tune::Subtitle { id: None } => mpv.set_property("sid", "no").await?,
+        Tune::SubtitleDelay { seconds } => mpv.set_property("sub-delay", tenths(seconds)).await?,
+        Tune::AudioDelay { seconds } => mpv.set_property("audio-delay", tenths(seconds)).await?,
+        Tune::SubtitleScale { percent } => mpv.set_property("sub-scale", f64::from(percent.clamp(25, 400)) / 100.0).await?,
+        Tune::SubtitleStyle => apply_style(mpv, &app.settings().player.subtitle_style, true).await,
+        Tune::Stats => {
+            mpv.command(vec![json!("script-binding"), json!("stats/display-stats-toggle")]).await?;
+        }
+        // The playback loop handles these; without one there is nothing to do.
+        Tune::RememberSpeed | Tune::Continue | Tune::AcceptAdvice | Tune::DismissAdvice => {}
     }
     refresh(app);
     Ok(())
@@ -286,6 +369,46 @@ pub async fn apply(app: &AppState, mpv: &Mpv, cmd: Tune) -> Result<()> {
 
 fn minutes_timer(app: &AppState, minutes: u32) -> Sleep {
     Sleep::Minutes { id: app.controls.next_timer.fetch_add(1, Ordering::Relaxed), ends_at_ms: now_ms() + minutes as i64 * 60_000 }
+}
+
+fn tenths(seconds: f64) -> f64 {
+    (seconds.clamp(-600.0, 600.0) * 100.0).round() / 100.0
+}
+
+/// How the settings' subtitle style reads as mpv properties. With `reset`, what is not set goes
+/// back to mpv's default (after a change while playing); at start mpv.conf stays in charge.
+fn style_properties(style: &crate::config::SubtitleStyle, reset: bool) -> Vec<(&'static str, Value)> {
+    let mut out: Vec<(&'static str, Value)> = Vec::new();
+    let mut put = |name, value: Option<Value>, normal: Value| match value {
+        Some(v) => out.push((name, v)),
+        None if reset => out.push((name, normal)),
+        None => {}
+    };
+    put("sub-scale", style.scale.map(|s| json!(f64::from(s.clamp(25, 400)) / 100.0)), json!(1.0));
+    put("sub-font", style.font.as_ref().filter(|f| !f.trim().is_empty()).map(|f| json!(f.trim())), json!("sans-serif"));
+    put("sub-color", style.color.as_deref().filter(|c| is_color(c)).map(|c| json!(c)), json!("#FFFFFF"));
+    put("sub-pos", style.position.map(|p| json!(f64::from(p.min(100)))), json!(100.0));
+    let boxed = style.background.map(|on| if on { "background-box" } else { "outline-and-shadow" });
+    put("sub-border-style", boxed.map(|b| json!(b)), json!("outline-and-shadow"));
+    if style.background == Some(true) {
+        put("sub-back-color", Some(json!("#B0000000")), Value::Null);
+    }
+    put("sub-ass-override", style.override_ass.map(|on| json!(if on { "force" } else { "scale" })), json!("scale"));
+    out
+}
+
+/// `#rrggbb` or `#aarrggbb`.
+pub fn is_color(text: &str) -> bool {
+    text.strip_prefix('#').is_some_and(|h| matches!(h.len(), 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Give mpv the subtitle style of the settings.
+pub async fn apply_style(mpv: &Mpv, style: &crate::config::SubtitleStyle, reset: bool) {
+    for (name, value) in style_properties(style, reset) {
+        if let Err(e) = mpv.set_property(name, value).await {
+            tracing::debug!("subtitle style {name}: {e:#}");
+        }
+    }
 }
 
 async fn set_volume(app: &AppState, mpv: &Mpv, value: f64) -> Result<()> {
@@ -356,6 +479,38 @@ fn global_parts(app: &AppState) -> (Repeat, Option<SleepState>) {
 
 // Following mpv -----------------------------------------------------------------
 
+/// One entry of mpv's `track-list`, if it is audio or subtitles.
+fn track_view(t: &Value) -> Option<TrackView> {
+    let kind = t["type"].as_str().filter(|k| matches!(*k, "audio" | "sub"))?;
+    let text = |k: &str| t[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut bits: Vec<String> = Vec::new();
+    bits.extend(text("lang").map(|l| l.to_uppercase()));
+    bits.extend(text("title"));
+    if let Some(codec) = text("codec").filter(|_| kind == "audio") {
+        bits.push(match t["demux-channel-count"].as_i64() {
+            Some(n) => format!("{} {}", codec.to_uppercase(), channels(n)),
+            None => codec.to_uppercase(),
+        });
+    }
+    if t["forced"].as_bool() == Some(true) {
+        bits.push("forced".into());
+    }
+    if bits.is_empty() {
+        bits.push(format!("Track {}", t["id"]));
+    }
+    Some(TrackView { id: t["id"].as_i64()?, kind: kind.into(), label: bits.join(" · "), selected: t["selected"].as_bool().unwrap_or(false) })
+}
+
+fn channels(n: i64) -> String {
+    match n {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} ch"),
+    }
+}
+
 /// mpv properties [`Tracker`] follows; observe each with a distinct id.
 pub const OBSERVED: &[&str] = &[
     "volume",
@@ -369,6 +524,16 @@ pub const OBSERVED: &[&str] = &[
     "hwdec-current",
     "frame-drop-count",
     "decoder-frame-drop-count",
+    "track-list",
+    "sub-delay",
+    "audio-delay",
+    "sub-scale",
+    "video-params",
+    "video-codec",
+    "audio-codec-name",
+    "container-fps",
+    "video-bitrate",
+    "audio-bitrate",
 ];
 
 /// First id used to observe [`OBSERVED`]; the player's own properties use the ids below it.
@@ -384,9 +549,28 @@ pub struct Tracker {
     mpv_chapter: Option<i64>,
     position_ms: i64,
     diag: Diagnostics,
+    tracks: Vec<TrackView>,
+    subtitle_delay: f64,
+    audio_delay: f64,
+    subtitle_scale: f64,
+    pub(crate) pause: Option<Pause>,
+    pub(crate) advice: Option<Advice>,
+    /// When playback stopped to buffer lately, and since when it has been stopped now.
+    stalls: Vec<Instant>,
+    stalled_since: Option<Instant>,
+    /// Buffering until then follows a seek or the start, which says nothing about the connection.
+    settled_at: Instant,
     emitted: Option<PlaybackState>,
     last_emit: Instant,
 }
+
+/// Stops within [`STALL_WINDOW`] that make another copy worth suggesting.
+const STALLS: usize = 3;
+const STALL_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// One stop this long is enough by itself.
+const LONG_STALL: Duration = Duration::from_secs(12);
+/// Buffering this soon after a seek or a new file is expected.
+const SETTLE: Duration = Duration::from_secs(4);
 
 impl Tracker {
     pub fn new(connection: ConnectionInfo) -> Self {
@@ -399,6 +583,15 @@ impl Tracker {
             mpv_chapter: None,
             position_ms: 0,
             diag: Diagnostics { connection: Some(connection), ..Default::default() },
+            tracks: Vec::new(),
+            subtitle_delay: 0.0,
+            audio_delay: 0.0,
+            subtitle_scale: 1.0,
+            pause: None,
+            advice: None,
+            stalls: Vec::new(),
+            stalled_since: None,
+            settled_at: Instant::now() + SETTLE,
             emitted: None,
             last_emit: Instant::now() - Duration::from_secs(5),
         }
@@ -436,7 +629,23 @@ impl Tracker {
                     .unwrap_or_default();
             }
             "chapter" => self.mpv_chapter = data.as_i64(),
-            "paused-for-cache" => self.diag.buffering = data.as_bool().unwrap_or(false),
+            "paused-for-cache" => {
+                self.diag.buffering = data.as_bool().unwrap_or(false);
+                self.on_buffering(self.diag.buffering, Instant::now());
+            }
+            "track-list" => self.tracks = data.as_array().map(|l| l.iter().filter_map(track_view).collect()).unwrap_or_default(),
+            "sub-delay" => self.subtitle_delay = data.as_f64().unwrap_or(0.0),
+            "audio-delay" => self.audio_delay = data.as_f64().unwrap_or(0.0),
+            "sub-scale" => self.subtitle_scale = data.as_f64().unwrap_or(1.0),
+            "video-params" => {
+                self.diag.video_size = data["w"].as_i64().zip(data["h"].as_i64()).map(|(w, h)| format!("{w}×{h}"));
+                self.diag.hdr = data["gamma"].as_str().filter(|g| matches!(*g, "pq" | "hlg")).map(str::to_string);
+            }
+            "video-codec" => self.diag.video_codec = data.as_str().map(str::to_string),
+            "audio-codec-name" => self.diag.audio_codec = data.as_str().map(str::to_string),
+            "container-fps" => self.diag.fps = data.as_f64().map(|f| (f * 1000.0).round() / 1000.0),
+            "video-bitrate" => self.diag.video_kbps = data.as_f64().map(|b| (b / 1000.0) as i64),
+            "audio-bitrate" => self.diag.audio_kbps = data.as_f64().map(|b| (b / 1000.0) as i64),
             "cache-buffering-state" => self.diag.buffer_percent = data.as_i64(),
             "demuxer-cache-duration" => self.diag.buffered_secs = data.as_f64().map(|s| (s * 10.0).round() / 10.0),
             "hwdec-current" => self.diag.hwdec = data.as_str().filter(|s| !s.is_empty()).map(str::to_string),
@@ -444,7 +653,35 @@ impl Tracker {
             "decoder-frame-drop-count" => self.diag.decoder_dropped_frames = data.as_i64().unwrap_or(0),
             _ => return false,
         }
-        !matches!(name, "demuxer-cache-duration" | "cache-buffering-state" | "frame-drop-count" | "decoder-frame-drop-count")
+        !matches!(name, "demuxer-cache-duration" | "cache-buffering-state" | "frame-drop-count" | "decoder-frame-drop-count" | "video-bitrate" | "audio-bitrate")
+    }
+
+    fn on_buffering(&mut self, on: bool, now: Instant) {
+        if !on {
+            self.stalled_since = None;
+        } else if self.stalled_since.is_none() && now >= self.settled_at {
+            self.stalled_since = Some(now);
+            self.stalls.push(now);
+            self.stalls.retain(|t| now.duration_since(*t) < STALL_WINDOW);
+            self.diag.stalls += 1;
+        }
+    }
+
+    /// A seek or a new file: the buffering that follows is not the connection's fault.
+    pub(crate) fn unsettle(&mut self) {
+        self.settled_at = Instant::now() + SETTLE;
+    }
+
+    /// Playback keeps stopping: time to look for something this connection can carry. True once
+    /// per run of stalls.
+    pub(crate) fn struggling(&mut self) -> bool {
+        let long = self.stalled_since.is_some_and(|t| t.elapsed() >= LONG_STALL);
+        if self.stalls.len() < STALLS && !long {
+            return false;
+        }
+        self.stalls.clear();
+        self.stalled_since = None;
+        true
     }
 
     pub fn on_time(&mut self, ms: i64) {
@@ -455,12 +692,13 @@ impl Tracker {
     pub fn new_item(&mut self, plex: &[Chapter]) {
         self.mpv_chapters.clear();
         self.mpv_chapter = None;
-        self.diag.buffering = false;
-        self.diag.buffer_percent = None;
-        self.diag.buffered_secs = None;
-        self.diag.dropped_frames = 0;
-        self.diag.decoder_dropped_frames = 0;
-        self.diag.recovered_from_ms = None;
+        let connection = self.diag.connection.take();
+        self.diag = Diagnostics { connection, ..Default::default() };
+        self.tracks.clear();
+        self.stalls.clear();
+        self.stalled_since = None;
+        self.advice = None;
+        self.unsettle();
         self.set_plex_chapters(plex);
     }
 
@@ -496,6 +734,12 @@ impl Tracker {
             chapters,
             chapter,
             diagnostics: self.diag.clone(),
+            tracks: self.tracks.clone(),
+            subtitle_delay: self.subtitle_delay,
+            audio_delay: self.audio_delay,
+            subtitle_scale: (self.subtitle_scale * 100.0).round() as u32,
+            pause: self.pause.clone(),
+            advice: self.advice.clone(),
         }
     }
 

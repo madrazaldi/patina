@@ -71,7 +71,7 @@ impl Library {
                             .child(Tab::new().label("Folders")),
                     )
                     .when(owned, |d| {
-                        d.child(Button::new("scan").outline().small().icon(IconName::RefreshCw).tooltip("Scan library files").on_click(move |_, _, cx| {
+                        d.child(Button::new("scan").outline().small().icon(IconName::RefreshCw).named("Scan library files").on_click(move |_, _, cx| {
                             let (app, id) = (core(cx), id.clone());
                             store::act(cx, async move { Ok::<_, anyhow::Error>(app.server()?.refresh_section(&id, false, None).await?) }, Some("Scanning library…".into()), false);
                         }))
@@ -138,7 +138,7 @@ impl Library {
                     .outline()
                     .small()
                     .icon(if self.desc { IconName::ArrowDownWideNarrow } else { IconName::ArrowUpNarrowWide })
-                    .tooltip(if self.desc { "Descending" } else { "Ascending" })
+                    .named(if self.desc { "Descending" } else { "Ascending" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.desc = !this.desc;
                         this.query_changed(cx);
@@ -237,9 +237,20 @@ impl Library {
             .child(Button::new("save-view").outline().small().label("Save view").disabled(name_empty).on_click(cx.listener(|this, _, window, cx| this.save_view(window, cx))))
             .children(saved.into_iter().enumerate().map(|(i, view)| {
                 let (v, id, name) = (view.clone(), view.id.clone(), view.name.clone());
+                let on_home = patina_core::discovery::on_home(&core(cx), &id);
+                let home_id = id.clone();
                 h_flex()
+                    .child(
+                        Button::new(("view-home", i))
+                            .secondary()
+                            .small()
+                            .icon(IconName::House)
+                            .when(on_home, |b| b.text_color(store(cx).read(cx).tint()))
+                            .named(if on_home { format!("Take {name} off Home") } else { format!("Show {name} on Home") })
+                            .on_click(move |_, _, cx| crate::pages::screen::act(format!("home-row:{home_id}"), cx)),
+                    )
                     .child(Button::new(("view", i)).secondary().small().label(view.name.clone()).on_click(cx.listener(move |this, _, _, cx| this.use_view(&v, cx))))
-                    .child(Button::new(("view-x", i)).secondary().small().icon(IconName::X).tooltip(format!("Remove saved view {name}")).on_click(move |_, _, cx| Self::remove_view(id.clone(), cx)))
+                    .child(Button::new(("view-x", i)).secondary().small().icon(IconName::X).named(format!("Remove saved view {name}")).on_click(move |_, _, cx| Self::remove_view(id.clone(), cx)))
             }));
         let _ = window;
         v_flex().flex_none().mb_6().gap_3().pb_4().border_b_1().border_color(theme.border).child(first).children(picked).child(views).into_any_element()

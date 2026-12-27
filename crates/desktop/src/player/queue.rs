@@ -124,7 +124,7 @@ impl QueuePanel {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::X)
-                                        .tooltip("Remove from queue")
+                                        .named("Remove from queue")
                                         .text_color(muted)
                                         // The row underneath jumps to the entry on click; removing must not.
                                         .on_click(move |_, _, cx| {
@@ -183,7 +183,7 @@ impl Render for QueuePanel {
                     .ghost()
                     .small()
                     .icon(IconName::Shuffle)
-                    .tooltip(if shuffled { "Unshuffle" } else { "Shuffle" })
+                    .named(if shuffled { "Unshuffle" } else { "Shuffle" })
                     .text_color(if shuffled { tint } else { muted })
                     .on_click(move |_, _, cx| edit(QueueCommand::Shuffle { on: !shuffled }, cx)),
             )
@@ -192,7 +192,7 @@ impl Render for QueuePanel {
                     .ghost()
                     .small()
                     .icon(IconName::CircleStop)
-                    .tooltip(if stop_after { "Keep playing after this" } else { "Stop after this" })
+                    .named(if stop_after { "Keep playing after this" } else { "Stop after this" })
                     .text_color(if stop_after { tint } else { muted })
                     .on_click(move |_, _, cx| edit(QueueCommand::StopAfter { on: !stop_after }, cx)),
             );

@@ -170,6 +170,17 @@ impl Main {
             return;
         }
         self.debug_done = true;
+        let app = core(cx);
+        if patina_core::screens::wants_setup(&app) {
+            nav::push(Route::Screen("setup".into()), cx);
+        }
+        // Once a day; a newer version shows as a banner until it is skipped or installed.
+        crate::store::quietly(cx, async move { patina_core::updates::check(&app, false).await }, |found, cx| {
+            store(cx).update(cx, |s, cx| {
+                s.update = found;
+                cx.notify();
+            })
+        });
         let info = &store(cx).read(cx).info;
         let (route, play) = (info.debug_route.clone(), info.debug_play.clone());
         if let Some(text) = route.as_deref().and_then(|r| nav::query(r, "q")) {
@@ -225,6 +236,32 @@ impl Main {
             main = main.child(item);
         }
 
+        // The screens the core describes; the ones about several servers only when there are.
+        let several = s.session.as_ref().is_some_and(|x| x.servers.len() > 1);
+        let discover = SidebarMenu::new().children(patina_core::screens::MENU.iter().filter_map(|(id, title, _)| {
+            let icon = match *id {
+                "everywhere" if several => IconName::Layers,
+                "tonight" => IconName::Sparkles,
+                "backlog" => IconName::ListTodo,
+                "calendar" => IconName::Calendar,
+                "watchlist" if several && s.has_tv() => IconName::MapPin,
+                "library?kind=movie" if several => IconName::Clapperboard,
+                "library?kind=show" if several => IconName::Tv,
+                "stats" => IconName::ChartColumn,
+                "servers" if several => IconName::Server,
+                "sync" if !s.waiting.is_empty() => IconName::RefreshCw,
+                _ => return None,
+            };
+            let name = id.split('?').next().unwrap_or("");
+            let on = matches!(&route, Route::Screen(now) if now == id || (name != "library" && now.split('?').next() == Some(name)) || (name == "library" && now.starts_with(id)));
+            let mut item = link(title, icon, Route::Screen((*id).into()), on);
+            if *id == "sync" {
+                let n = s.waiting.len();
+                item = item.suffix(move |_, _| div().text_xs().text_color(tint).child(n.to_string()));
+            }
+            Some(item)
+        }));
+
         let scanning: Vec<String> = s.activities.iter().filter_map(|a| a.section_id.clone()).collect();
         let libraries = SidebarMenu::new().children(s.sections.iter().map(|d| {
             let key = d.key.clone().unwrap_or_default();
@@ -261,6 +298,7 @@ impl Main {
         if !s.sections.is_empty() {
             groups.push(Section::new(Some("Libraries".into()), libraries));
         }
+        groups.push(Section::new(Some("Discover".into()), discover));
 
         let servers = session.as_ref().map(|x| (x.servers.clone(), x.server_id.clone())).unwrap_or_default();
         let user_button = h_flex()
@@ -407,8 +445,8 @@ impl Main {
                 cx.notify();
             })))
             .child(div().w_px().h_4().mx_1p5().bg(theme.border))
-            .child(Button::new("back").ghost().small().icon(IconName::ChevronLeft).tooltip(concat!("Back (", cmd_label!("["), ")")).disabled(!can_back).on_click(|_, _, cx| nav::back(cx)))
-            .child(Button::new("forward").ghost().small().icon(IconName::ChevronRight).tooltip(concat!("Forward (", cmd_label!("]"), ")")).disabled(!can_forward).on_click(|_, _, cx| nav::forward(cx)))
+            .child(Button::new("back").ghost().small().icon(IconName::ChevronLeft).named(concat!("Back (", cmd_label!("["), ")")).disabled(!can_back).on_click(|_, _, cx| nav::back(cx)))
+            .child(Button::new("forward").ghost().small().icon(IconName::ChevronRight).named(concat!("Forward (", cmd_label!("]"), ")")).disabled(!can_forward).on_click(|_, _, cx| nav::forward(cx)))
             .child(
                 div().ml_2().w(px(320.)).child(
                     Input::new(&self.search)
@@ -441,6 +479,36 @@ impl Main {
             .text_color(theme.muted_foreground)
             .child("Connection lost. Reconnecting… Saved results and downloads remain available.")
             .child(Button::new("retry-connection").outline().small().label("Retry").on_click(|_, _, cx| refresh(cx)))
+    }
+
+    fn update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let update = store(cx).read(cx).update.clone()?;
+        let theme = cx.theme().clone();
+        let (url, version) = (update.url.clone(), update.version.clone());
+        let hide = |cx: &mut App| {
+            store(cx).update(cx, |s, cx| {
+                s.update = None;
+                cx.notify();
+            })
+        };
+        Some(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .py_2()
+                .px(theme::GUTTER)
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.secondary.opacity(0.5))
+                .text_sm()
+                .child(div().flex_1().child(format!("Patina {} is available.", update.version)))
+                .child(Button::new("update-see").outline().small().label("See what's new").on_click(move |_, _, cx| actions::open_url(&url, cx)))
+                .child(Button::new("update-later").ghost().small().label("Not now").on_click(move |_, _, cx| hide(cx)))
+                .child(Button::new("update-skip").ghost().small().label("Skip this version").on_click(move |_, _, cx| {
+                    pages::screen::act(format!("skip-update:{version}"), cx);
+                    hide(cx);
+                })),
+        )
     }
 
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
@@ -518,6 +586,7 @@ impl Render for Main {
         self.debug_start(cx);
         let content = self.content(window, cx);
         let shell = h_flex()
+            .relative()
             .size_full()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -569,11 +638,14 @@ impl Render for Main {
                     .bg(cx.theme().background)
                     .child(self.topbar(cx))
                     .when(!connected, |d| d.child(self.connection_banner(cx)))
+                    .children(self.update_banner(cx))
                     .child(player::failure_banner(window, cx))
                     .child(player::resume_banner(window, cx))
                     .child(div().flex_1().min_h_0().overflow_hidden().child(content))
-                    .child(player::now_playing_bar(window, cx)),
+                    // While the picture covers the window, the bar is part of it.
+                    .when(!player::video::covers(cx), |d| d.child(player::now_playing_bar(window, cx))),
             )
+            .children(player::video::overlay(window, cx))
             .into_any_element()
     }
 }

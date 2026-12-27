@@ -8,6 +8,7 @@ mod notifications;
 mod playback;
 mod playlists;
 mod playqueue;
+mod segments;
 mod status;
 
 use reqwest::Method;
@@ -16,7 +17,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::client::{ClientInfo, Http, Params};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::models::*;
 
 pub use library::LibraryQuery;
@@ -24,6 +25,7 @@ pub use metadata::MetadataOptions;
 pub use notifications::Notification;
 pub use playback::{TimelineState, TimelineUpdate, TranscodeOptions};
 pub use playqueue::PlayQueueRequest;
+pub use segments::{Segment, Segments};
 pub use status::HistoryQuery;
 
 /// Client bound to one Plex Media Server connection.
@@ -33,6 +35,17 @@ pub struct PlexServer {
     base: Url,
     token: String,
     machine_identifier: Option<String>,
+    cache: Option<std::sync::Arc<dyn ResponseCache>>,
+}
+
+/// Keeps answers for browsing while the server can't be reached. Keys are the path and query,
+/// without tokens.
+pub trait ResponseCache: Send + Sync {
+    /// The server can't be reached at all: answer from what is kept without asking it.
+    fn offline(&self) -> bool;
+    fn wants(&self, path: &str) -> bool;
+    fn put(&self, key: &str, body: &[u8]);
+    fn get(&self, key: &str) -> Option<Vec<u8>>;
 }
 
 impl std::fmt::Debug for PlexServer {
@@ -61,7 +74,12 @@ impl PlexServer {
             let path = format!("{}/", base.path());
             base.set_path(&path);
         }
-        Ok(Self { http, base, token: token.to_string(), machine_identifier: None })
+        Ok(Self { http, base, token: token.to_string(), machine_identifier: None, cache: None })
+    }
+
+    pub fn with_cache(mut self, cache: Option<std::sync::Arc<dyn ResponseCache>>) -> Self {
+        self.cache = cache;
+        self
     }
 
     pub fn with_machine_identifier(mut self, id: Option<String>) -> Self {
@@ -135,7 +153,28 @@ impl PlexServer {
     }
 
     pub(crate) async fn get(&self, path: &str, params: &Params) -> Result<MediaContainer> {
-        self.container(Method::GET, path, params).await
+        let Some(cache) = self.cache.as_ref().filter(|c| c.wants(path)) else {
+            return self.container(Method::GET, path, params).await;
+        };
+        let key = if params.0.is_empty() { path.to_string() } else { format!("{path}?{}", params.to_query_string()) };
+        let kept = || cache.get(&key).and_then(|b| crate::client::decode::<Envelope>(path, &b).ok()).map(|e| e.media_container);
+        if cache.offline() {
+            return kept().ok_or_else(|| Error::Other("This was not opened before, so it can't be shown offline.".into()));
+        }
+        let ask = async {
+            let resp = self.http.send(self.http.request(Method::GET, self.url(path)?, Some(&self.token), params)).await?;
+            Ok::<_, Error>(resp.bytes().await?)
+        };
+        match ask.await {
+            Ok(bytes) => {
+                let env: Envelope = crate::client::decode(path, &bytes)?;
+                cache.put(&key, &bytes);
+                Ok(env.media_container)
+            }
+            // Only an unreachable server is stood in for; an answer like 404 is news.
+            Err(e @ Error::Http(_)) => kept().ok_or(e),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) async fn empty(&self, method: Method, path: &str, params: &Params) -> Result<()> {

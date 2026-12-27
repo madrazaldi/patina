@@ -20,11 +20,13 @@ pub struct CardRow {
     shape: Option<Shape>,
     use_art: bool,
     more: Option<Route>,
+    notes: Vec<String>,
+    head: Option<AnyElement>,
 }
 
 impl CardRow {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, items: Vec<Metadata>) -> Self {
-        Self { id: id.into(), title: title.into(), items, shape: None, use_art: false, more: None }
+        Self { id: id.into(), title: title.into(), items, shape: None, use_art: false, more: None, notes: Vec::new(), head: None }
     }
 
     pub fn shape(mut self, shape: Shape) -> Self {
@@ -35,6 +37,18 @@ impl CardRow {
     /// Continue-watching style cards.
     pub fn use_art(mut self, on: bool) -> Self {
         self.use_art = on;
+        self
+    }
+
+    /// A second line per card, see [`Card::note`].
+    pub fn notes(mut self, notes: Vec<String>) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    /// Something above the cards, such as choices for what they show.
+    pub fn head(mut self, head: Option<AnyElement>) -> Self {
+        self.head = head;
         self
     }
 
@@ -73,13 +87,15 @@ impl RenderOnce for CardRow {
                 d.child(Button::new("more").ghost().small().label("See all").text_color(cx.theme().muted_foreground).on_click(move |_, _, cx| nav::push(route.clone(), cx)))
             })
             .when(!(at_start && at_end) && max > px(0.), |d| {
-                d.child(Button::new("left").outline().small().icon(IconName::ChevronLeft).tooltip("Scroll left").disabled(at_start).on_click(page(-1.)))
-                    .child(Button::new("right").outline().small().icon(IconName::ChevronRight).tooltip("Scroll right").disabled(at_end).on_click(page(1.)))
+                d.child(Button::new("left").outline().small().icon(IconName::ChevronLeft).named("Scroll left").disabled(at_start).on_click(page(-1.)))
+                    .child(Button::new("right").outline().small().icon(IconName::ChevronRight).named("Scroll right").disabled(at_end).on_click(page(1.)))
             });
         let use_art = self.use_art;
+        let notes = self.notes;
         div()
             .id(self.id)
             .child(section_head(self.title, Some(controls.into_any_element())))
+            .children(self.head.map(|h| div().mb_3().child(h)))
             .child(
                 super::h_scroll("cards")
                     .mx(-GUTTER)
@@ -90,7 +106,7 @@ impl RenderOnce for CardRow {
                     .track_scroll(&scroll)
                     .children(self.items.into_iter().enumerate().map(|(i, item)| {
                         let key = format!("{}:{}:{i}", item.rating_key(), item.key.as_deref().unwrap_or(""));
-                        Card::new(ElementId::Name(key.into()), item).shape(shape).use_art(use_art).width(width)
+                        Card::new(ElementId::Name(key.into()), item).shape(shape).use_art(use_art).width(width).note(notes.get(i).cloned().unwrap_or_default())
                     })),
             )
             .into_any_element()

@@ -4,12 +4,15 @@
 //! [`CoreEvent`](patina_core::CoreEvent); [`store::Store`] mirrors those for the
 //! views, which call the core directly (see [`core::bg`]) for everything else.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod actions;
 mod art;
 #[cfg(debug_assertions)]
 mod automation;
 mod core;
 mod dialogs;
+mod engine;
 mod format;
 mod gate;
 mod menu;
@@ -28,12 +31,26 @@ use std::sync::Arc;
 use gpui_kit::*;
 use patina_core::AppState;
 
+/// Past this size the log is moved to `patina.log.1` at startup.
+const LOG_LIMIT: u64 = 5 * 1024 * 1024;
+
+/// Log to `patina.log` in the data folder, which diagnostic reports quote, and warnings to the terminal.
+fn init_logging() {
+    use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
+    let filter = |default: &str| EnvFilter::new(std::env::var("PATINA_LOG").unwrap_or_else(|_| default.into()));
+    let dir = patina_core::config::data_dir();
+    let path = dir.join("patina.log");
+    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+    let file = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f)).with_filter(filter("warn,patina=info,patina_core=info,mpv=info")));
+    tracing_subscriber::registry().with(file).with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(filter("warn"))).init();
+}
+
 fn main() {
-    let filter = std::env::var("PATINA_LOG").unwrap_or_else(|_| "warn".into());
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .init();
+    init_logging();
 
     // Background work (network, mpv, downloads) runs on tokio; the UI on GPUI's own executor.
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("patina-core").build().expect("tokio runtime");
@@ -49,10 +66,12 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         theme::init(cx);
+        cx.set_reduce_motion(patina_core::ops::setup::reduce_motion(&app.settings().app.reduce_motion));
         cx.set_global(core::Core(app.clone()));
         store::init(events, cx);
         nav::init(cx);
         shell::bind_keys(cx);
+        player::video::init(cx);
         #[cfg(debug_assertions)]
         automation::init(cx);
 
@@ -66,7 +85,7 @@ fn main() {
         .detach();
 
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if cx.windows().is_empty() || player::video::alone(cx) {
                 cx.quit();
             }
         })

@@ -163,6 +163,11 @@ impl App {
         if self.core.tv().is_some() {
             rows.push((SwitchUser, "Switch Plex Home user…", "U"));
         }
+        let mut rows: Vec<_> = rows.into_iter().map(|(a, label, key)| (a, label.into(), key)).collect();
+        // What the core offers goes after the ways to play.
+        let at = rows.iter().take_while(|r| matches!(r.0, Play | PlayFromStart | PlayOptions | PlayAll | Shuffle)).count();
+        let more = item.rating_key.iter().filter(|_| self.session.is_some()).flat_map(|_| patina_core::screens::item_actions(&self.core, &item.meta)).map(|a| (Do(Box::new(a.clone())), a.label.into(), ""));
+        rows.splice(at..at, more);
         self.modal = Some(Modal::Menu(Menu { title: item.full_title(), rows, cursor: 0 }));
     }
 
@@ -301,6 +306,7 @@ impl App {
             GoToParent => self.go_to_parent(false),
             GoToGrandparent => self.go_to_parent(true),
             Row(op) => self.run_row(op),
+            Do(a) => self.run_action(*a),
             Bulk(op) => self.bulk_run(op),
         }
     }
