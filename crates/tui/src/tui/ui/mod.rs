@@ -452,6 +452,7 @@ mod tests {
     #[test]
     fn now_playing_line() {
         let np = NowPlaying {
+            preview_media: 0,
             item: patina_plex::Metadata { title: Some("Heat".into()), kind: Some("movie".into()), ..Default::default() },
             position_ms: 65_000,
             duration_ms: 600_000,

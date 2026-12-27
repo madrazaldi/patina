@@ -93,6 +93,7 @@ impl Player {
             })
         });
         self.app.set_now_playing(Some(NowPlaying {
+            preview_media: c.media_index,
             item: c.item.clone(),
             position_ms: c.time_ms,
             duration_ms: c.duration_ms,

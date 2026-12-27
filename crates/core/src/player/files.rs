@@ -101,6 +101,7 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
                             mpv.get_property(&format!("playlist/{pos}/id")).await.ok().and_then(|v| v.as_i64())
                         } else { None };
                         np = (pos >= 0).then(|| files.get(pos as usize)).flatten().map(|d| NowPlaying {
+                            preview_media: 0,
                             item: d.item.clone(),
                             position_ms: crate::offline::position(d),
                             duration_ms: d.item.duration.unwrap_or(0),

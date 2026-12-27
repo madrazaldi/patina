@@ -121,6 +121,9 @@ impl From<&Session> for SessionView {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NowPlaying {
+    /// Version to query for online scrub previews.
+    #[serde(skip)]
+    pub preview_media: usize,
     pub item: Metadata,
     pub position_ms: i64,
     pub duration_ms: i64,

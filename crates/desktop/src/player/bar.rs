@@ -27,6 +27,17 @@ pub fn now_playing_bar(window: &mut Window, cx: &mut App) -> AnyElement {
     bar.into_any_element()
 }
 
+/// Plex thumbnail offsets are relative to one part of the selected version.
+fn preview_location(parts: &[patina_plex::Part], mut ms: i64) -> Option<(i64, i64)> {
+    for (index, part) in parts.iter().enumerate() {
+        if index + 1 == parts.len() || ms < part.duration? {
+            return Some((part.id?, ms));
+        }
+        ms -= part.duration?.max(0);
+    }
+    None
+}
+
 pub(super) struct Bar {
     /// The fraction under the pointer while scrubbing, held after release until playback catches up.
     preview: Option<std::sync::Arc<RenderImage>>,
@@ -56,7 +67,7 @@ impl Bar {
             preview: None,
             preview_time: None,
             preview_task: None,
-            frame_uid: None,
+            frame_uid: store(cx).read(cx).now_playing.as_ref().map(|np| np.uid),
             frame: None,
             mini: false,
             scrub: None,
@@ -84,6 +95,17 @@ impl Bar {
         }
         // A closed panel opens at the playing entry next time.
         let panel = s.panel;
+        let uid = s.now_playing.as_ref().map(|np| np.uid);
+        if self.frame_uid != uid {
+            self.frame_uid = uid;
+            self.scrubbing = false;
+            self.scrub = None;
+            self.preview_task = None;
+            self.preview_time = None;
+            for old in [self.frame.take(), self.preview.take()].into_iter().flatten() {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+        }
         if panel != Some(Panel::Queue) {
             self.queue.update(cx, |q, _| q.placed = false);
         }
@@ -130,7 +152,9 @@ impl Bar {
         self.scrubbing = false;
         self.preview_task = None;
         self.preview_time = None;
-        self.preview = None;
+        if let Some(old) = self.preview.take() {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
         let Some(np) = store(cx).read(cx).now_playing.clone() else { return };
         if let Some(f) = self.scrub {
             self.seek_to((f as f64 * np.duration_ms as f64) as i64, np.duration_ms, cx);
@@ -166,7 +190,8 @@ impl Bar {
         if self.scrubbing
             && !np.local
             && self.preview_time != Some((np.uid, ms))
-            && let Some(id) = np.item.media.first().and_then(|m| m.parts.first()).and_then(|p| p.id)
+            && let Some(media) = np.item.media.get(np.preview_media)
+            && let Some((id, offset)) = preview_location(&media.parts, ms)
         {
             let app = core(cx);
             let item = np.item.clone();
@@ -175,12 +200,14 @@ impl Bar {
                 cx.background_executor().timer(Duration::from_millis(90)).await;
                 let image = bg(async move {
                     let server = patina_core::servers::server_of(&app, &item).await.ok()?;
-                    let (bytes, _) = server.bytes(&format!("/library/parts/{id}/indexes/sd/{ms}"), &Default::default()).await.ok()?;
+                    let (bytes, _) = server.bytes(&format!("/library/parts/{id}/indexes/sd/{offset}"), &Default::default()).await.ok()?;
                     crate::art::decode(&bytes)
                 })
                 .await;
                 let _ = this.update(cx, |b, cx| {
-                    b.preview = image;
+                    if let Some(old) = std::mem::replace(&mut b.preview, image) {
+                        cx.drop_image(old, None);
+                    }
                     cx.notify();
                 });
             }));
@@ -480,15 +507,6 @@ impl Render for Bar {
         };
 
         let mut container = v_flex().flex_none();
-        if self.frame_uid != Some(np.uid) {
-            self.frame_uid = Some(np.uid);
-            if let Some(old) = self.frame.take() {
-                let _ = window.drop_image(old);
-            }
-            self.preview = None;
-            self.preview_task = None;
-            self.preview_time = None;
-        }
         if integrated && !is_track {
             window.request_animation_frame();
             if let Some((w, h, data)) = player::frame(&core(cx))
@@ -540,5 +558,24 @@ impl Render for Bar {
                     .children(floating),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_location;
+    use patina_plex::Part;
+
+    #[test]
+    fn previews_use_part_relative_offsets() {
+        let mut parts = [
+            Part { id: Some(41), duration: Some(2500), ..Default::default() },
+            Part { id: Some(42), ..Default::default() },
+        ];
+        assert_eq!(preview_location(&parts, 2499), Some((41, 2499)));
+        assert_eq!(preview_location(&parts, 2500), Some((42, 0)));
+        assert_eq!(preview_location(&parts, 4000), Some((42, 1500)));
+        parts[0].duration = None;
+        assert_eq!(preview_location(&parts, 4000), None);
     }
 }
