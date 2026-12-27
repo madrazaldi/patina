@@ -852,6 +852,14 @@ fn mpv_split_title_seeks_across_boundary() {
             path.to_string_lossy().into_owned()
         })
         .collect();
+    let download: downloads::Download = serde_json::from_value(serde_json::json!({
+        "id": "split", "serverId": "test", "serverName": "Mock", "file": paths[0],
+        "size": 0, "received": 0, "addedAt": 0, "state": "done",
+        "item": {"Media": [{"Part": [{"duration": 2000}, {"duration": 2000}]}]},
+        "bundle": {"parts": 2, "subtitles": [1]}
+    }))
+    .unwrap();
+    std::fs::write(format!("{}.patina-sub-1", paths[0]), "1\n00:00:00,100 --> 00:00:01,900\nPart two\n").unwrap();
     let output = Command::new("mpv")
         .args([
             "--no-config",
@@ -859,11 +867,15 @@ fn mpv_split_title_seeks_across_boundary() {
             "--ao=null",
             "--start=3",
             "--frames=1",
-            "--term-playing-msg=length=${=duration} position=${=time-pos}",
+            "--term-playing-msg=length=${=duration} position=${=time-pos} subtitle=${=sid}",
         ])
+        .arg(format!("--sub-file={}", download.subtitle_path().unwrap()))
         .arg(patina_core::player::join_parts(&paths))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success() && stdout.contains("length=4") && stdout.contains("position=3"), "{stdout}");
+    assert!(
+        output.status.success() && stdout.contains("length=4") && stdout.contains("position=3") && stdout.contains("subtitle=1"),
+        "{stdout}"
+    );
 }

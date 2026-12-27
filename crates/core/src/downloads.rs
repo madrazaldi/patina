@@ -60,6 +60,9 @@ pub struct Bundle {
     pub version: Option<i64>,
     pub key: Option<String>,
     pub parts: usize,
+    /// One-based part being transferred, zero before the worker starts.
+    #[serde(default)]
+    pub current_part: usize,
     pub subtitles: Vec<usize>,
     pub height: Option<u32>,
 }
@@ -98,7 +101,10 @@ impl Download {
             if self.bundle.subtitles.contains(&i) {
                 segments.push(format!("%{}%{},0,{duration}", path.len(), path));
             } else {
-                segments.push(format!("!gap,length={duration}"));
+                // mpv 0.38–0.40 cannot parse !gap. An empty in-memory WebVTT
+                // track keeps the next subtitle aligned without a temporary file.
+                let blank = "memory://WEBVTT\n\n";
+                segments.push(format!("%{}%{},0,{duration}", blank.len(), blank));
             }
         }
         Some(format!("edl://{}", segments.join(";")))
@@ -261,7 +267,13 @@ fn plan(
             }
             let index = crate::prefs::media_index(Some(&scope), &item, version);
             let media = &item.media[index];
-            let bundle = Bundle { version: media.id, key: media.parts.first().and_then(|p| p.key.clone()), height, ..Default::default() };
+            let bundle = Bundle {
+                version: media.id,
+                key: media.parts.first().and_then(|p| p.key.clone()),
+                parts: media.parts.len(),
+                height,
+                ..Default::default()
+            };
             list.push(Download {
                 id,
                 server_id: session.server_id.clone(),
@@ -627,6 +639,7 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
             d.poster = poster;
             d.size = estimate as i64;
             d.bundle.parts = media.parts.len();
+            d.bundle.current_part = 1;
             d.received = offset as i64;
             d.validator = validator;
             d.source_key = Some(key.to_string());
@@ -705,6 +718,13 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     for (i, segment) in media.parts.iter().enumerate() {
         let mut sources = Vec::new();
         if i > 0 {
+            update(|list| {
+                if let Some(d) = list.iter_mut().find(|d| d.id == id) {
+                    d.bundle.current_part = i + 1;
+                    d.received = received as i64;
+                }
+            })?;
+            emit(app);
             sources.push((false, segment.key.as_deref().context("Missing segment")?));
         }
         if let Some(key) = segment.subtitle_streams().find(|s| s.selected && s.is_external()).and_then(|s| s.key.as_deref()) {
@@ -720,20 +740,39 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
             let mut extra = tokio::fs::File::create(&tmp).await?;
             let before = received;
             let start = Instant::now();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+            let mut last_chunk = start;
+            loop {
+                ensure!(last_chunk.elapsed() < Duration::from_secs(60), "The download stalled. Resume to try again.");
                 if last_check.elapsed() >= Duration::from_secs(1) {
                     last_check = Instant::now();
                     if !is_active(app, id) {
                         return Ok(false);
                     }
-                    ensure!(allowed(&app.settings().player).await, "Network or schedule changed. Resume during the configured window.");
+                    if !allowed(&app.settings().player).await {
+                        update(|list| {
+                            if let Some(d) = list.iter_mut().find(|d| d.id == id && d.state == State::Downloading) {
+                                d.state = State::Queued;
+                            }
+                        })?;
+                        return Ok(false);
+                    }
                 }
+                let chunk = tokio::select! {
+                    chunk = stream.next() => chunk,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                };
+                let Some(chunk) = chunk else { break };
+                let chunk = chunk?;
                 received += chunk.len() as u64;
                 ensure!(available.is_none_or(|limit| received <= limit), "Storage budget reached");
                 throttle(rate, start, received - before).await;
                 extra.write_all(&chunk).await?;
-                set_progress(app, id, Some(received as i64));
+                last_chunk = Instant::now();
+                if last.elapsed() >= Duration::from_millis(500) {
+                    last = Instant::now();
+                    set_progress(app, id, Some(received as i64));
+                    emit(app);
+                }
             }
             ensure!(size.is_none_or(|n| received - before == n), "Incomplete segment");
             extra.sync_all().await?;

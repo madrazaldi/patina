@@ -104,7 +104,22 @@ fn row_sub(d: &Download) -> String {
         String::new()
     };
     let album = if d.item.kind() == "track" { d.item.parent_title.clone().unwrap_or_default() } else { String::new() };
-    [album, size, d.server_name.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    let media = d.item.media.iter().find(|m| match d.bundle.version {
+        Some(id) => m.id == Some(id),
+        None => m.parts.first().and_then(|p| p.key.as_ref()) == d.bundle.key.as_ref(),
+    });
+    let resolution = media.and_then(|m| m.video_resolution.clone()).unwrap_or_default();
+    let subtitles = media
+        .and_then(|m| m.parts.iter().flat_map(|p| p.subtitle_streams()).find(|s| s.selected))
+        .and_then(|s| s.language.as_ref().or(s.language_code.as_ref()))
+        .map(|lang| format!("{lang} subtitles"))
+        .unwrap_or_default();
+    let parts = match d.bundle.parts {
+        0 | 1 => String::new(),
+        n if d.state == State::Downloading => format!("Part {} of {n}", d.bundle.current_part.max(1)),
+        n => format!("{n} parts"),
+    };
+    [album, resolution, subtitles, parts, size, d.server_name.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 fn group_sub(g: &Group) -> String {
