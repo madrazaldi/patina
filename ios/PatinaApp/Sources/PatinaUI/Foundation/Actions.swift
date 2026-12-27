@@ -28,10 +28,10 @@ extension AppStore {
     }
 
     /// Download an item, or every episode/track below it, for offline playback.
-    public func download(_ item: Metadata) {
+    public func download(_ item: Metadata, mediaIndex: Int? = nil) {
         Task {
             do {
-                let n = try await Commands.download(app, ratingKey: Metadata.ratingKey(item))
+                let n = try await Commands.download(app, ratingKey: Metadata.ratingKey(item), mediaIndex: mediaIndex)
                 toast(n == 0 ? "Already downloaded" : n == 1 ? "Downloading…" : "Downloading \(n) items…")
                 Haptics.success()
             } catch {

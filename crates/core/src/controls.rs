@@ -386,6 +386,7 @@ pub struct Tracker {
     diag: Diagnostics,
     emitted: Option<PlaybackState>,
     last_emit: Instant,
+    stalls: u8,
 }
 
 impl Tracker {
@@ -400,6 +401,7 @@ impl Tracker {
             position_ms: 0,
             diag: Diagnostics { connection: Some(connection), ..Default::default() },
             emitted: None,
+            stalls: 0,
             last_emit: Instant::now() - Duration::from_secs(5),
         }
     }
@@ -436,7 +438,13 @@ impl Tracker {
                     .unwrap_or_default();
             }
             "chapter" => self.mpv_chapter = data.as_i64(),
-            "paused-for-cache" => self.diag.buffering = data.as_bool().unwrap_or(false),
+            "paused-for-cache" => {
+                let next = data.as_bool().unwrap_or(false);
+                if next && !self.diag.buffering {
+                    self.stalls = self.stalls.saturating_add(1);
+                }
+                self.diag.buffering = next;
+            }
             "cache-buffering-state" => self.diag.buffer_percent = data.as_i64(),
             "demuxer-cache-duration" => self.diag.buffered_secs = data.as_f64().map(|s| (s * 10.0).round() / 10.0),
             "hwdec-current" => self.diag.hwdec = data.as_str().filter(|s| !s.is_empty()).map(str::to_string),
@@ -455,6 +463,7 @@ impl Tracker {
     pub fn new_item(&mut self, plex: &[Chapter]) {
         self.mpv_chapters.clear();
         self.mpv_chapter = None;
+        self.stalls = 0;
         self.diag.buffering = false;
         self.diag.buffer_percent = None;
         self.diag.buffered_secs = None;
@@ -504,6 +513,20 @@ impl Tracker {
     pub fn publish(&mut self, app: &AppState, urgent: bool) {
         if !urgent && self.last_emit.elapsed() < Duration::from_secs(1) {
             return;
+        }
+        if self.stalls == 3 {
+            self.stalls += 1;
+            if let Some(now) = app.now_playing()
+                && !now.local
+            {
+                if let Some(m) = now.item.media.iter().filter(|m| m.bitrate.is_some()).min_by_key(|m| m.bitrate)
+                    && now.item.media.len() > 1
+                {
+                    app.toast(format!("Repeated buffering. Try the lower bitrate copy · {}", m.label()));
+                } else {
+                    app.toast("Repeated buffering. Try another server in Search all servers or lower the playback quality.");
+                }
+            }
         }
         let state = self.view(global_parts(app));
         if self.emitted.as_ref() == Some(&state) {

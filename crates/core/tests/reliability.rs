@@ -275,6 +275,7 @@ async fn mpv_worker() {
         account: "alice".into(),
         validator: None,
         source_key: None,
+        bundle: Default::default(),
         policy: None,
     };
     let mut next = d.clone();
@@ -754,4 +755,108 @@ async fn failure_worker() {
     patina_core::ops::playback::forget_saved(&app);
     assert!(patina_core::ops::playback::saved_queue(&app).is_none());
     patina_core::report::flush(&app, Duration::from_secs(10)).await;
+}
+
+/// Leave the reporting endpoint offline for the entire first process. A new
+/// process must flush the saved intent to the same server once writes recover.
+#[test]
+fn completed_watch_survives_outage_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("movie.mkv"), b"fixture").unwrap();
+    for status in ["503", "200"] {
+        let mut mock = Command::new(python())
+            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mock_pms.py"))
+            .args(["--port", "0", "--report-status", status, "--media"])
+            .arg(root.path())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first = String::new();
+        let mut stderr = std::io::BufReader::new(mock.stderr.take().unwrap());
+        stderr.read_line(&mut first).unwrap();
+        let url = first.trim().strip_prefix("mock PMS on ").unwrap();
+        let worker = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "completion_worker", "--nocapture"])
+            .env("PATINA_COMPLETION_SERVER", url)
+            .env("PATINA_WRITE_STATUS", status)
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("PATINA_DATA_DIR", root.path())
+            .status()
+            .unwrap();
+        let _ = mock.kill();
+        let log = String::from_utf8_lossy(&mock.wait_with_output().unwrap().stdout).into_owned();
+        assert!(worker.success(), "{log}");
+        if status == "503" {
+            assert!(log.contains("failed report"), "{log}");
+        } else {
+            assert_eq!(log.matches("\"what\": \"scrobble\"").count(), 1, "{log}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn completion_worker() {
+    let Ok(url) = std::env::var("PATINA_COMPLETION_SERVER") else { return };
+    use patina_core::{recovery::Scope, report};
+    let app = AppState::new(Arc::new(Sink), tokio::runtime::Handle::current());
+    let server = PlexServer::new(ClientInfo::new("test", "Patina", "test"), &url, "alice").unwrap();
+    let session = Session {
+        server: server.clone(),
+        server_id: "mock-machine-0001".into(),
+        server_name: "test".into(),
+        tv: None,
+        user: None,
+        servers: vec![],
+        owned: true,
+    };
+    app.set_session(Some(session.clone()), vec![]);
+    if std::env::var("PATINA_WRITE_STATUS").unwrap() == "503" {
+        let u = patina_plex::TimelineUpdate {
+            rating_key: "101".into(),
+            key: "/library/metadata/101".into(),
+            state: patina_plex::TimelineState::Stopped,
+            time_ms: 180000,
+            duration_ms: 180000,
+            play_queue_item_id: None,
+            session: None,
+        };
+        let p = offline::stage(&Scope::of(&session), &u, true).unwrap();
+        report::reporter(&app).send(server, report::Op::Final(u, Box::new(p)));
+        assert!(report::flush(&app, Duration::from_secs(10)).await);
+        assert_eq!(offline::pending(&session).unwrap().len(), 1);
+    } else {
+        offline::sync(&app).await.unwrap();
+        offline::sync(&app).await.unwrap();
+        assert!(offline::pending(&session).unwrap().is_empty());
+        assert!(server.metadata("101", MetadataOptions::default()).await.unwrap().unwrap().is_watched());
+    }
+}
+
+#[test]
+#[ignore = "requires mpv and ffmpeg on PATH"]
+fn mpv_split_title_seeks_across_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = ["part 1,é.mkv", "part 2;test.mkv"]
+        .iter()
+        .map(|file| {
+            let path = root.path().join(file);
+            assert!(
+                Command::new("ffmpeg")
+                    .args(["-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=2"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let output = Command::new("mpv")
+        .args(["--no-config", "--vo=null", "--ao=null", "--start=3", "--frames=1", "--term-playing-msg=length=${duration}"])
+        .arg(patina_core::player::join_parts(&paths))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("length=4"), "{stdout}");
 }

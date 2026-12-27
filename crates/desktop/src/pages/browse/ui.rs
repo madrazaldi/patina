@@ -5,7 +5,7 @@ use crate::prelude::*;
 use std::rc::Rc;
 
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
+use crate::widgets::Spinner;
 use patina_plex::Metadata;
 
 use crate::format::Shape;

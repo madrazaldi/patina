@@ -148,6 +148,28 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p patina-desktop --target ${{ matrix.target }}
 
+      - name: Build macOS app and DMG
+        if: runner.os == 'macOS'
+        env:
+          APPLE_P12: ${{ secrets.APPLE_P12 }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash tools/package/macos.sh target/${{ matrix.target }}/release/patina "patina-$GITHUB_REF_NAME-${{ matrix.target }}"
+
+      - name: Build Debian installer
+        if: runner.os == 'Linux'
+        run: bash tools/package/linux.sh target/${{ matrix.target }}/release/patina "patina-$GITHUB_REF_NAME-${{ matrix.target }}"
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DRoot=$PWD" "/DVersion=$version" "/DPackageName=patina-$env:GITHUB_REF_NAME-${{ matrix.target }}" tools/package/windows.iss
+
       - name: Package and upload
         shell: bash
         env:
@@ -165,7 +187,12 @@ jobs:
             tar czf "$name.tar.gz" "$name"
             archive="$name.tar.gz"
           fi
-          gh release upload "$GITHUB_REF_NAME" "$archive" --clobber
+          case "$RUNNER_OS" in
+            Windows) installer="$name-setup.exe" ;;
+            macOS) installer="$name.dmg" ;;
+            Linux) installer="$name.deb" ;;
+          esac
+          gh release upload "$GITHUB_REF_NAME" "$archive" "$installer" --clobber
 
   checksums:
     name: Checksums

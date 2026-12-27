@@ -11,7 +11,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenu, SidebarMenuItem, SidebarToggleButton};
-use gpui_kit::component::spinner::Spinner;
+use crate::widgets::Spinner;
 use gpui_kit::component::{Collapsible, Icon, h_flex, v_flex};
 use patina_core::session;
 use patina_core::state::Stage;

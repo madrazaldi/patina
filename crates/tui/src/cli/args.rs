@@ -10,8 +10,85 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum FeedArg {
+    Continue,
+    Recent,
+    Library,
+    Watchlist,
+    Episodes,
+    Backlog,
+    Calendar,
+    Random,
+}
+
 #[derive(Subcommand)]
 pub enum Command {
+    /// Store credentials in the OS vault or the private settings file (headless mode).
+    Credentials {
+        #[arg(value_parser=["system","file"])]
+        storage: String,
+    },
+    /// Browse grouped titles and server availability. Library pages also populate the offline catalogue.
+    Unified {
+        #[arg(value_enum)]
+        feed: FeedArg,
+        #[arg(long, default_value_t = 0)]
+        start: u32,
+        #[arg(long, default_value_t = 40)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline search of the cached title index.
+    Cached { query: Option<String> },
+    /// Choose a copy using connection type, bandwidth and media preferences.
+    Recommend {
+        query: String,
+        #[arg(long)]
+        play: bool,
+        #[arg(long, default_value_t = 1)]
+        result: usize,
+    },
+    /// Set preferred servers (comma-separated names or IDs) or the remote bandwidth limit.
+    Network {
+        #[arg(long, value_delimiter = ',')]
+        prefer: Vec<String>,
+        #[arg(long)]
+        remote_kbps: Option<u32>,
+    },
+    /// Personal watch history and year in review (UTC).
+    Stats {
+        #[arg(long)]
+        year: Option<i32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose a film by available time and genre, with automatic genre suggestions.
+    Tonight {
+        #[arg(long, default_value_t = 120)]
+        minutes: u32,
+        #[arg(long)]
+        theme: Option<String>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Check mpv, IPC and storage. Optionally check Plex connectivity and export a redacted report.
+    Doctor {
+        #[arg(long)]
+        network: bool,
+        #[arg(long)]
+        export: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check GitHub for a new stable release.
+    Update,
+    /// Show this account's pending playback changes and optionally retry.
+    Sync {
+        #[arg(long)]
+        retry: bool,
+    },
     /// Sign in with plex.tv and choose a server (or pass --url and --token).
     Login {
         #[arg(long)]
@@ -198,6 +275,25 @@ pub enum UsersAction {
 
 #[derive(Subcommand)]
 pub enum DownloadsAction {
+    /// Download a title. Versions start at 1. Optional conversion uses local ffmpeg.
+    Add {
+        rating_key: String,
+        #[arg(long)]
+        version: Option<std::num::NonZeroUsize>,
+        #[arg(long)]
+        height: Option<u32>,
+    },
+    /// Group stored bytes by server and series or movie.
+    Storage,
+    /// Set the UTC start/end window (22-06 or any), bandwidth (0 for unlimited), or Wi-Fi restriction.
+    Schedule {
+        #[arg(long)]
+        hours: Option<String>,
+        #[arg(long)]
+        kib_s: Option<u32>,
+        #[arg(long,action=clap::ArgAction::Set)]
+        wifi_only: Option<bool>,
+    },
     /// Smart downloads: list the policies, or change them.
     Policy {
         #[command(subcommand)]

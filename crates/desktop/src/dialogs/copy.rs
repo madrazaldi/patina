@@ -9,6 +9,7 @@ use crate::nav::{self, Route};
 
 pub struct CopyDialog {
     group: Group,
+    recommendation: Option<patina_core::ops::unified::Recommendation>,
     /// Playing or opening is dropped if the account or server changed meanwhile.
     guard: Guard,
 }
@@ -18,7 +19,19 @@ pub fn open(group: Group, window: &mut Window, cx: &mut App) {
         Some(y) => format!("{} ({y})", group.title),
         None => group.title.clone(),
     };
-    let view = cx.new(|cx| CopyDialog { group, guard: Guard::new(cx) });
+    let app = crate::core::core(cx);
+    let view = cx.new(|cx| CopyDialog { group: group.clone(), recommendation: None, guard: Guard::new(cx) });
+    let weak = view.downgrade();
+    cx.spawn(async move |cx| {
+        let result = crate::core::bg(async move { patina_core::ops::unified::recommend(&app, &group).await }).await;
+        if let Ok(rec) = result {
+            let _ = weak.update(cx, |d, cx| {
+                d.recommendation = Some(rec);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
     form::show(view, title, form::WIDE, window, cx);
 }
 
@@ -47,6 +60,26 @@ impl Render for CopyDialog {
         let desc = format!("{}. Choose the copy to play.", if n == 1 { "On one server".to_string() } else { format!("On {n} servers") });
         v_flex()
             .child(form::desc(desc, cx))
+            .when_some(self.recommendation.clone(), |d, r| {
+                let item = self.group.copies[r.copy].item.clone();
+                d.child(Button::new("recommended").primary().label(format!("Play recommended · {}", r.reason)).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        window.close_dialog(cx);
+                        if this.guard.valid(cx) {
+                            patina_core::player::play(
+                                crate::core::core(cx),
+                                patina_core::player::PlayRequest {
+                                    item: item.clone(),
+                                    media_index: Some(r.version),
+                                    quality: Some(r.quality.clone()),
+                                    resume: true,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    },
+                )))
+            })
             .child(crate::widgets::rows(cx).children(self.group.copies.iter().enumerate().map(|(i, copy)| {
                 let resumable = copy.item.progress().is_some();
                 let (c1, c2, c3) = (copy.clone(), copy.clone(), copy.clone());

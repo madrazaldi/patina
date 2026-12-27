@@ -9,7 +9,7 @@ use chrono::{Local, TimeZone};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::spinner::Spinner;
+use crate::widgets::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use patina_core::ops::server::{self as ops, Bucket, Maintenance, Overview, Pref, PrefGroup, Stats, Usage, UsersDevices};

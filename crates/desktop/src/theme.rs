@@ -32,7 +32,7 @@ fn white(alpha: f32) -> Hsla {
 
 /// Faint text (`--text-3`).
 pub fn faint() -> Hsla {
-    grey(0.556)
+    grey(0.675)
 }
 
 pub fn init(cx: &mut App) {
@@ -59,7 +59,7 @@ pub fn init(cx: &mut App) {
         c.foreground = foreground;
         c.border = border;
         c.input = input;
-        c.ring = grey(0.556);
+        c.ring = grey(0.708);
         c.popover = popover;
         c.popover_foreground = foreground;
         c.primary = primary;

@@ -3,6 +3,8 @@ name = "patina-desktop"
 description = "Patina's desktop app: a native GPUI front end on patina-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [[bin]]

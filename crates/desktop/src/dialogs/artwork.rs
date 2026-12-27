@@ -1,7 +1,7 @@
 //! Poster / background picker.
 
 use crate::prelude::*;
-use gpui_kit::component::spinner::Spinner;
+use crate::widgets::Spinner;
 use patina_plex::Metadata;
 use serde_json::Value;
 

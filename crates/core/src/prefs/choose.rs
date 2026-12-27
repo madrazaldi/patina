@@ -257,6 +257,10 @@ pub fn pick_version(r: &Resolved, versions: &[Media]) -> usize {
     if versions.len() < 2 || !r.has_version_rules() {
         return 0;
     }
+    versions.iter().enumerate().min_by_key(|(i, m)| (version_cost(r, m), *i)).map_or(0, |(i, _)| i)
+}
+
+fn version_cost(r: &Resolved, media: &Media) -> i32 {
     let want = r.resolution.rank();
     let score = |m: &Media| {
         let mut s = 0;
@@ -278,5 +282,17 @@ pub fn pick_version(r: &Resolved, versions: &[Media]) -> usize {
         }
         s
     };
-    versions.iter().enumerate().min_by_key(|(i, m)| (score(m), *i)).map_or(0, |(i, _)| i)
+    score(media)
+}
+
+pub fn for_item(app: &AppState, item: &Metadata) -> Resolved {
+    scope_for(app, item).map(|s| effective(&load(), &s, show_of(item)).resolve()).unwrap_or_else(|| Rules::default().resolve())
+}
+
+pub fn compatibility(r: &Resolved, m: &Media) -> (i32, bool, bool) {
+    let audio = m.parts.iter().any(|p| {
+        p.audio_streams().any(|s| stream_lang(s).is_some_and(|l| r.audio.contains(&l)) && !(r.avoid_commentary && is_commentary(s)))
+    });
+    let sub = m.parts.iter().any(|p| p.subtitle_streams().any(|s| stream_lang(s).is_some_and(|l| r.subtitle_langs.contains(&l))));
+    (version_cost(r, m) - i32::from(audio) * 50 - i32::from(sub) * 30, audio, sub)
 }

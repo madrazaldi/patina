@@ -357,12 +357,12 @@ impl Item {
         );
     }
 
-    fn on_download(item: &Metadata, d: Option<&Download>, cx: &mut App) {
+    fn on_download(item: &Metadata, version: usize, d: Option<&Download>, cx: &mut App) {
         match d.map(|d| (&d.state, d.id.clone())) {
             Some((State::Done, _)) => nav::push(Route::Downloads, cx),
             Some((State::Failed | State::Paused, id)) => downloads::retry(&core(cx), &id),
             Some(_) => {}
-            None => actions::download(item, cx),
+            None => actions::download_version(item, item.is_playable().then_some(version), cx),
         }
     }
 
@@ -578,7 +578,7 @@ impl Item {
             };
             group = group.child(b.on_click(move |_, _, cx| {
                 if !busy {
-                    Self::on_download(&it, saved.as_ref(), cx)
+                    Self::on_download(&it, media_index, saved.as_ref(), cx)
                 }
             }));
         }

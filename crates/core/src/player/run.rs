@@ -125,6 +125,7 @@ pub(super) async fn spawn_mpv(
             mpv.set_property("http-header-fields", Value::Array(headers)).await.context("starting the player")?;
             (mpv, events)
         }
+        None if settings.integrated && super::has_surface() => Mpv::integrated(headers).await?,
         None => Mpv::spawn(SpawnOptions {
             program: settings.mpv_program(),
             extra_args: split_args(&settings.extra_args),

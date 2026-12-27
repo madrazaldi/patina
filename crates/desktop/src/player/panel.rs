@@ -118,7 +118,48 @@ impl Render for PlayerPanel {
             _ => None,
         };
 
+        let show = s.now_playing.as_ref().and_then(|np| {
+            let app = core(cx);
+            player::speed_key(&patina_core::prefs::scope_for(&app, &np.item)?, &np.item)
+        });
+        use player::Adjustment;
+        let adjustments = h_flex().flex_wrap().gap_1().children(
+            [
+                ("Audio", Adjustment::Audio),
+                ("Subtitles", Adjustment::Subtitle),
+                ("−100 ms", Adjustment::Delay(-0.1)),
+                ("+100 ms", Adjustment::Delay(0.1)),
+                ("A−", Adjustment::Scale(-0.1)),
+                ("A+", Adjustment::Scale(0.1)),
+                ("Contrast", Adjustment::Contrast),
+                ("Stats", Adjustment::Stats),
+                ("Float mpv", Adjustment::Floating),
+            ]
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, a))| !s.settings.player.integrated || !matches!(a, Adjustment::Floating))
+            .map(|(i, (label, a))| chip(("adjust", i).into(), false).label(label).on_click(move |_, _, cx| player::adjust(&core(cx), a))),
+        );
+        let seconds = s.settings.player.intermission_seconds;
         let controls = v_flex()
+            .child(adjustments)
+            .when_some(show, |d, key| {
+                d.child(Button::new("save-speed").outline().small().label("Remember speed for this show").on_click(move |_, _, cx| {
+                    let key = key.clone();
+                    store(cx).update(cx, |s, cx| {
+                        s.update_player(cx, move |p| {
+                            p.show_speeds.insert(key, ps.speed);
+                        })
+                    });
+                }))
+            })
+            .child(h_flex().gap_1().child(label("Break")).children([0, 30, 60, 300].into_iter().enumerate().map(|(i, n)| {
+                chip(("break", i).into(), n == seconds).label(if n == 0 { "Off".into() } else { format!("{n}s") }).on_click(
+                    move |_, _, cx| {
+                        store(cx).update(cx, |s, cx| s.update_player(cx, move |p| p.intermission_seconds = n));
+                    },
+                )
+            })))
             .gap_3()
             .child(
                 h_flex()

@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           # mpv and ffmpeg for the playback tests, the rest for GPUI (crates/desktop).
-          sudo apt-get install -y libssl-dev mpv ffmpeg \
+          sudo apt-get install -y libssl-dev mpv ffmpeg libmpv2 \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
 
       # Self-hosted runners keep target/ between runs.
@@ -63,14 +63,16 @@ jobs:
 
       - name: mpv playback tests
         if: runner.os == 'Linux'
-        run: cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
+        run: |
+          cargo test -p patina-core --test reliability --locked -- --ignored --test-threads=1 mpv_
+          cargo test -p patina-mpv --locked renders_clip -- --ignored
+          cargo build -p patina-tui --locked
+          python3 tools/test_client.py target/debug/patina-tui
 
   # The iOS app's backend package. It builds and tests on macOS with no simulator.
-  # Informational for now: it is not one of the jobs that CI OK waits on.
   ios:
     name: iOS package (PatinaKit)
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -94,7 +96,6 @@ jobs:
   ios-app:
     name: iOS app (simulator build)
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -118,11 +119,22 @@ jobs:
           -destination 'generic/platform=iOS Simulator'
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build -quiet
 
+  minimum:
+    name: Rust 1.92 compatibility
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1
+      - run: cargo check --workspace --locked
+        env:
+          RUSTFLAGS: ""
+
   # Single required check for branch protection.
   ok:
     name: CI OK
     if: always()
-    needs: [rust]
+    needs: [rust, ios, ios-app, minimum]
     runs-on: ubuntu-24.04
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')

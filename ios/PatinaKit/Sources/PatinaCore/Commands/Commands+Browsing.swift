@@ -4,8 +4,8 @@ import Foundation
 import PlexKit
 
 extension Commands {
-    public static func homeHubs(_ app: AppState) async throws -> [Hub] {
-        try await app.call("home_hubs")
+    public static func homeHubs(_ app: AppState, layout: HomeLayout = .init()) async throws -> [Hub] {
+        try await app.call("home_hubs", ["unified": layout.unified, "discovery": layout.discovery])
     }
 
     public static func sectionHubs(_ app: AppState, id: String) async throws -> [Hub] {

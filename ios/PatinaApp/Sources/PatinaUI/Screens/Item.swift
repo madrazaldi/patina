@@ -426,6 +426,11 @@ struct ItemScreen: View {
                         Menu {
                             ForEach(Array(versions.enumerated()), id: \.offset) { i, v in
                                 Button(Media.label(v)) { store.play(m, .init(mediaIndex: i)) }
+                                if Metadata.serverId(m) == nil && store.downloaded(m) == nil {
+                                    Button("Download \(Media.label(v))", systemImage: "arrow.down.circle") {
+                                        store.download(m, mediaIndex: i)
+                                    }
+                                }
                             }
                         } label: {
                             pill("Version", Media.label(picked), "square.stack.3d.up")

@@ -26,6 +26,7 @@ pub struct Home {
     /// The last good list, shown while reloading or after a failed reload.
     stale: Option<Vec<Hub>>,
     revision: u64,
+    generation: u64,
     customizing: bool,
     index: usize,
     _subs: Vec<Subscription>,
@@ -44,7 +45,7 @@ impl Home {
             }
             cx.notify();
         })];
-        let mut this = Self { hubs: Load::Loading, stale: None, revision: 0, customizing: false, index: 0, _subs: subs };
+        let mut this = Self { hubs: Load::Loading, stale: None, generation: 0, revision: 0, customizing: false, index: 0, _subs: subs };
         this.load(cx);
         this
     }
@@ -52,9 +53,15 @@ impl Home {
     fn load(&mut self, cx: &mut Context<Self>) {
         self.revision = store(cx).read(cx).revision;
         let app = core(cx);
+        let layout = Self::layout(cx);
+        self.generation += 1;
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let result = bg(async move { Ok::<_, anyhow::Error>(app.server()?.home_hubs(20).await?) }).await;
+            let result = bg(async move { patina_core::ops::unified::home(&app, layout).await }).await;
             this.update(cx, |h, cx| {
+                if h.generation != generation {
+                    return;
+                }
                 h.hubs = Load::from_result(result);
                 if let Some(list) = h.hubs.ready() {
                     h.stale = Some(list.clone());
@@ -201,11 +208,33 @@ impl Home {
             .mx(GUTTER)
             .mt_2()
             .mb_6()
-            .child(h_flex().px_4().py_3().gap_3().child(Checkbox::new("home-compact").label("Compact Continue Watching").checked(compact).on_click(move |on, _, cx| {
-                let mut l = l.clone();
-                l.compact_continue = *on;
-                Self::save_layout(l, cx);
-            })))
+            .child(h_flex().px_4().py_3().gap_3().child(
+                Checkbox::new("home-compact").label("Compact Continue Watching").checked(compact).on_click(move |on, _, cx| {
+                    let mut l = l.clone();
+                    l.compact_continue = *on;
+                    Self::save_layout(l, cx);
+                }),
+            ))
+            .children(
+                [
+                    ("unified", "Combine servers and show upcoming releases", layout.unified),
+                    ("discovery", "Tonight’s picks and saved views", layout.discovery),
+                ]
+                .into_iter()
+                .map(|(id, label, on)| {
+                    let this = cx.weak_entity();
+                    h_flex().px_4().py_3().child(Checkbox::new(id).label(label).checked(on).on_click(move |on, _, cx| {
+                        let mut l = Self::layout(cx);
+                        if id == "unified" {
+                            l.unified = *on;
+                        } else {
+                            l.discovery = *on;
+                        }
+                        Self::save_layout(l, cx);
+                        let _ = this.update(cx, |h, cx| h.load(cx));
+                    }))
+                }),
+            )
             .children(all.iter().enumerate().map(|(i, hub)| {
                 let key = hub_key(hub);
                 let title = hub.title.clone().unwrap_or_default();

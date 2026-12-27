@@ -3,6 +3,8 @@ name = "patina-ffi"
 description = "The core for the iOS app: patina-core behind a UniFFI interface"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 publish = false
 

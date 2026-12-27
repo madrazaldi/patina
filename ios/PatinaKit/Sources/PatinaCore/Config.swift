@@ -136,6 +136,8 @@ public nonisolated struct HomeLayout: SettingsSection {
     /// Hubs that are hidden by default (the legacy On Deck) but turned on.
     public var shown: [String] = []
     public var compactContinue = false
+    public var unified = false
+    public var discovery = false
 
     public init() {}
 
@@ -151,6 +153,8 @@ public nonisolated struct HomeLayout: SettingsSection {
         order = try Read.field(t, "order", [], Read.strings)
         hidden = try Read.field(t, "hidden", [], Read.strings)
         shown = try Read.field(t, "shown", [], Read.strings)
+        unified = try Read.field(t, "unified", false, Read.bool)
+        discovery = try Read.field(t, "discovery", false, Read.bool)
         compactContinue = try Read.field(t, "compact_continue", false, Read.bool)
     }
 
@@ -158,6 +162,7 @@ public nonisolated struct HomeLayout: SettingsSection {
         [
             "order": .array(order.map { .string($0) }), "hidden": .array(hidden.map { .string($0) }),
             "shown": .array(shown.map { .string($0) }), "compact_continue": .bool(compactContinue),
+            "unified": .bool(unified), "discovery": .bool(discovery),
         ]
     }
 }

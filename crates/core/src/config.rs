@@ -13,6 +13,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Settings {
     /// Stable per-install identifier sent as `X-Plex-Client-Identifier`.
     pub client_id: String,
+    pub system_credentials: bool,
+    pub schema_version: u32,
     pub auth: AuthSettings,
     pub server: ServerSettings,
     pub player: PlayerSettings,
@@ -27,6 +29,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            system_credentials: false,
+            schema_version: 1,
             client_id: uuid::Uuid::new_v4().to_string(),
             auth: AuthSettings::default(),
             server: ServerSettings::default(),
@@ -87,6 +91,15 @@ pub struct PlayerSettings {
     pub discord_app_id: String,
     /// Where downloads for offline playback go; a default folder when empty.
     pub downloads_dir: String,
+    pub download_kib_s: u32,
+    pub download_hours_utc: Option<[u8; 2]>,
+    pub wifi_only: bool,
+    pub server_order: Vec<String>,
+    pub remote_kbps: u32,
+    pub check_updates: bool,
+    pub integrated: bool,
+    pub intermission_seconds: u32,
+    pub show_speeds: std::collections::BTreeMap<String, f64>,
 }
 
 impl Default for PlayerSettings {
@@ -105,6 +118,15 @@ impl Default for PlayerSettings {
             discord: false,
             discord_app_id: String::new(),
             downloads_dir: String::new(),
+            download_kib_s: 0,
+            download_hours_utc: None,
+            wifi_only: false,
+            server_order: Vec::new(),
+            remote_kbps: 12000,
+            check_updates: false,
+            integrated: false,
+            intermission_seconds: 0,
+            show_speeds: Default::default(),
         }
     }
 }
@@ -143,11 +165,19 @@ pub struct UiSettings {
     pub poster_size: u32,
     /// Blur thumbnails and summaries of unwatched episodes.
     pub hide_spoilers: bool,
+    pub reduce_motion: bool,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { accent: "paper".into(), poster_size: 160, hide_spoilers: false, saved_views: Vec::new(), home_layouts: Default::default() }
+        Self {
+            accent: "paper".into(),
+            poster_size: 160,
+            hide_spoilers: false,
+            reduce_motion: false,
+            saved_views: Vec::new(),
+            home_layouts: Default::default(),
+        }
     }
 }
 
@@ -159,6 +189,8 @@ pub struct HomeLayout {
     /// Hubs that are hidden by default (the legacy On Deck) but turned on.
     pub shown: Vec<String>,
     pub compact_continue: bool,
+    pub unified: bool,
+    pub discovery: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -378,8 +410,18 @@ impl Settings {
             }
         };
         let client_id_saved = table.contains_key("client_id");
-        match table.try_into() {
-            Ok(settings) => Some(Loaded { settings, client_id_saved }),
+        match table.try_into::<Settings>() {
+            Ok(mut settings) => {
+                if settings.schema_version > 1 {
+                    tracing::error!("Unsupported settings version");
+                    return None;
+                }
+                if settings.system_credentials && crate::vault::read(&mut settings).is_err() {
+                    tracing::error!("Unlock your system credential store to use Patina");
+                    return None;
+                }
+                Some(Loaded { settings, client_id_saved })
+            }
             Err(e) => {
                 tracing::warn!("ignoring unreadable {}: {e}", path.display());
                 None
@@ -424,7 +466,11 @@ impl Settings {
     pub fn save(&self) -> anyhow::Result<()> {
         *SETTINGS_CACHE.lock().unwrap() = None;
         if !json_settings() {
-            return crate::storage::write(&config_file(), toml::to_string_pretty(self)?.as_bytes());
+            let mut file = self.clone();
+            if file.system_credentials {
+                crate::vault::save(&mut file)?;
+            }
+            return crate::storage::write(&config_file(), toml::to_string_pretty(&file)?.as_bytes());
         }
         // Secrets go to the platform's store and never into the file.
         let mut file = self.clone();
@@ -449,9 +495,15 @@ impl Settings {
         // Never overwrite an existing unreadable file with defaults.
         let mut latest = if config_file().exists() {
             Self::read_fresh().ok_or_else(|| anyhow::anyhow!("Settings could not be read; the existing file was preserved."))?.settings
-        } else { self.clone() };
+        } else {
+            self.clone()
+        };
+        let was_secure = latest.system_credentials;
         f(&mut latest)?;
         latest.save()?;
+        if was_secure && !latest.system_credentials {
+            crate::vault::clear(&latest)?;
+        }
         Ok(latest)
     }
 

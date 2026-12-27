@@ -205,6 +205,91 @@ pub async fn run(command: Command) -> Result<()> {
     let mut cx = Cx::new();
     let core = cx.core.clone();
     match command {
+        Command::Credentials { storage } => {
+            core.try_update_settings(|s| {
+                s.system_credentials = storage == "system";
+                Ok(())
+            })?;
+            println!("Credential storage · {storage}");
+            return Ok(());
+        }
+        Command::Cached { query } => {
+            let filter = query.unwrap_or_default().to_lowercase();
+            for title in ops::unified::cached(&core)?.entries.values().filter(|s| s.to_lowercase().contains(&filter)) {
+                println!("{title}");
+            }
+            return Ok(());
+        }
+        Command::Network { prefer, remote_kbps } => {
+            core.try_update_settings(|s| {
+                if !prefer.is_empty() {
+                    s.player.server_order = prefer;
+                }
+                if let Some(n) = remote_kbps {
+                    s.player.remote_kbps = n;
+                }
+                Ok(())
+            })?;
+            let p = core.settings().player;
+            println!("Server preference {:?}, remote {} kbps", p.server_order, p.remote_kbps);
+            return Ok(());
+        }
+        Command::Doctor { network, export, json } => {
+            let connected = network && cx.ready().await.is_ok();
+            let mut r = ops::setup::doctor(&core, connected).await;
+            if network && !connected {
+                r["connection"] = serde_json::json!({"ok":false});
+            }
+            let report = serde_json::to_string_pretty(&r)?;
+            if let Some(path) = export {
+                let mut f = std::fs::File::create_new(path)?;
+                f.write_all(report.as_bytes())?;
+            }
+            if !json {
+                println!("Patina diagnostics");
+            }
+            println!("{report}");
+            return Ok(());
+        }
+        Command::Update => {
+            println!("{}", ops::setup::latest_release().await?);
+            return Ok(());
+        }
+        Command::Downloads { action: Some(DownloadsAction::Storage), .. } => {
+            let mut bytes = std::collections::BTreeMap::new();
+            for d in downloads::list(&core) {
+                let name = d.item.grandparent_title.as_deref().unwrap_or_else(|| d.item.title());
+                *bytes.entry(format!("{} / {name}", d.server_name)).or_insert(0i64) += d.received;
+            }
+            println!("{}", serde_json::to_string_pretty(&bytes)?);
+            return Ok(());
+        }
+        Command::Downloads { action: Some(DownloadsAction::Schedule { hours, kib_s, wifi_only }), .. } => {
+            core.try_update_settings(|s| {
+                if let Some(h) = hours {
+                    s.player.download_hours_utc = if h == "any" {
+                        None
+                    } else {
+                        let (a, b) = h.split_once('-').ok_or_else(|| anyhow!("Use 22-06 or any"))?;
+                        let (a, b) = (a.parse::<u8>()?, b.parse::<u8>()?);
+                        if a >= 24 || b >= 24 || a == b {
+                            bail!("Expected distinct hours from 00 to 23");
+                        }
+                        Some([a, b])
+                    };
+                }
+                if let Some(v) = kib_s {
+                    s.player.download_kib_s = v;
+                }
+                if let Some(v) = wifi_only {
+                    s.player.wifi_only = v;
+                }
+                Ok(())
+            })?;
+            let p = core.settings().player;
+            println!("Hours UTC {:?}, {} KiB/s, Wi-Fi only {}", p.download_hours_utc, p.download_kib_s, p.wifi_only);
+            return Ok(());
+        }
         Command::ConfigPath => {
             println!("{}", config::config_dir().join("config.toml").display());
             return Ok(());
@@ -275,6 +360,129 @@ pub async fn run(command: Command) -> Result<()> {
     cx.ready().await?;
     let server = core.server()?;
     match command {
+        Command::Unified { feed, start, limit, json } => {
+            use ops::unified::{self, Feed};
+            let which = match feed {
+                FeedArg::Continue => Feed::Continue,
+                FeedArg::Recent => Feed::Recent,
+                FeedArg::Watchlist => Feed::Watchlist,
+                FeedArg::Library => Feed::Library,
+                FeedArg::Calendar => Feed::Calendar,
+                FeedArg::Backlog => Feed::Backlog,
+                FeedArg::Episodes | FeedArg::Random => Feed::Episodes,
+            };
+            let mut page = unified::page(&core, which, start, limit).await?;
+            if matches!(feed, FeedArg::Random) {
+                page.results.groups.retain(|g| g.copies.iter().all(|c| !c.item.is_watched()));
+                fastrand::shuffle(&mut page.results.groups);
+            }
+            if which == Feed::Library && !page.results.groups.is_empty() {
+                unified::cache(&core, &page.results.groups, false)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                for s in &page.results.servers {
+                    println!(
+                        "{} · {:?} · {} · {} ms",
+                        s.name,
+                        s.state,
+                        page.routes.get(&s.id).map_or("—", String::as_str),
+                        page.latency_ms.get(&s.id).unwrap_or(&0)
+                    );
+                }
+                for g in page.results.groups {
+                    let m = &g.copies[0].item;
+                    let date = if matches!(which, Feed::Episodes | Feed::Calendar) {
+                        m.originally_available_at.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{date} {} · {}",
+                        m.full_title(),
+                        g.copies.iter().map(|c| format!("{} [{}]", c.server_name, c.item.rating_key())).collect::<Vec<_>>().join(", ")
+                    );
+                }
+            }
+        }
+        Command::Recommend { query, play, result } => {
+            let found = xsearch::search_all(&core, &query, |_| {}).await;
+            let g = found.groups.get(result.wrapping_sub(1)).ok_or_else(|| anyhow!("No matching result"))?;
+            let choice = ops::unified::recommend(&core, g).await?;
+            println!("{} · {}", g.title, choice.reason);
+            if play {
+                let item = g.copies[choice.copy].item.clone();
+                player::play(
+                    core.clone(),
+                    PlayRequest {
+                        item,
+                        media_index: Some(choice.version),
+                        quality: Some(choice.quality),
+                        resume: true,
+                        ..Default::default()
+                    },
+                );
+                play_until_stopped(&mut cx).await?;
+            }
+        }
+        Command::Tonight { minutes, theme, out } => {
+            let movies = ops::insights::tonight(&core, minutes, theme).await?;
+            print_items(&movies.into_iter().map(Item::from).collect::<Vec<_>>(), out)?;
+        }
+        Command::Stats { year, json } => {
+            let s = ops::insights::history(&core, year).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!(
+                    "{} · {} plays · {} rewatches · {:.1} estimated hours",
+                    year.map_or("All years".into(), |y| y.to_string()),
+                    s.plays,
+                    s.rewatches,
+                    s.estimated_minutes as f64 / 60.
+                );
+                if s.known_completion > 0 {
+                    println!("Completion {:.0}%", 100. * s.completed as f64 / s.known_completion as f64);
+                }
+                for (label, map) in [("Movies", &s.movies), ("Shows", &s.shows), ("Genres", &s.genres)] {
+                    println!(
+                        "{label}  {}",
+                        ops::insights::ranked(map).into_iter().take(5).map(|(k, v)| format!("{k} ({v})")).collect::<Vec<_>>().join(" · ")
+                    );
+                }
+                for (month, minutes) in &s.months {
+                    let days: String = (1..=31)
+                        .map(|d| match s.days.get(&format!("{month}-{d:02}")) {
+                            None => '·',
+                            Some(0..=30) => '░',
+                            Some(31..=90) => '▒',
+                            Some(91..=180) => '▓',
+                            _ => '█',
+                        })
+                        .collect();
+                    println!("{month}  {days}  {:.1} h", *minutes as f64 / 60.);
+                }
+            }
+        }
+        Command::Sync { retry } => {
+            if retry {
+                patina_core::offline::sync(&core).await?;
+            }
+            for p in patina_core::offline::pending(&core.session().unwrap())? {
+                println!("{}  {}", p.rating_key, if p.watched { "watched".into() } else { format!("{} ms", p.position) });
+            }
+        }
+        Command::Downloads { action: Some(DownloadsAction::Add { rating_key, version, height }), .. } => {
+            let n = downloads::enqueue_version(&core, &rating_key, version.map(|v| v.get() - 1), height).await?;
+            println!("{n} queued");
+            if downloads::allowed(&core.settings().player).await {
+                wait_for_downloads(&core).await;
+            }
+            if let Some(err) = downloads::list(&core).iter().find(|d| d.item.rating_key() == rating_key).and_then(|d| d.error.clone()) {
+                bail!("{err}");
+            }
+        }
         Command::Servers { switch } => {
             let snap = core.snapshot();
             let session = snap.session.ok_or_else(|| anyhow!("not signed in"))?;
@@ -462,7 +670,7 @@ pub async fn run(command: Command) -> Result<()> {
             let part = Item::from(item).primary_part().and_then(|p| p.key.clone()).ok_or_else(|| anyhow!("no media"))?;
             println!("{}", server.part_url(&part, false)?);
         }
-        Command::Login { .. } | Command::Logout | Command::ConfigPath | Command::Downloads { action: None, .. } => unreachable!(),
+        _ => unreachable!("local commands handled before connecting"),
     }
     Ok(())
 }
@@ -578,7 +786,19 @@ fn report(r: &smart::Report, out: Output) -> Result<()> {
 async fn wait_for_downloads(core: &patina_core::state::AppState) {
     let mut last = String::new();
     loop {
-        let busy = downloads::list(core).iter().filter(|d| matches!(d.state, downloads::State::Queued | downloads::State::Downloading)).count();
+        let Some(session) = core.session() else { return };
+        let account = patina_core::offline::account(&session);
+        if !downloads::allowed(&core.settings().player).await {
+            return;
+        }
+        let busy = downloads::list(core)
+            .iter()
+            .filter(|d| {
+                d.server_id == session.server_id
+                    && (d.account.is_empty() || d.account == account)
+                    && matches!(d.state, downloads::State::Queued | downloads::State::Downloading)
+            })
+            .count();
         if busy == 0 {
             return;
         }

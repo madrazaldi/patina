@@ -10,8 +10,8 @@ extension Commands {
     }
 
     /// Queue an item, or every playable item of a show, season, album or playlist. Returns how many were added.
-    public static func download(_ app: AppState, ratingKey: String) async throws -> Int {
-        try await app.call("download", ["ratingKey": ratingKey])
+    public static func download(_ app: AppState, ratingKey: String, mediaIndex: Int? = nil) async throws -> Int {
+        try await app.call("download", ["ratingKey": ratingKey, "mediaIndex": mediaIndex])
     }
 
     public static func removeDownload(_ app: AppState, id: String) {

@@ -44,7 +44,17 @@ fn main() {
     let (sink, events) = core::GuiSink::new();
     core::set_runtime(handle.clone());
     let app = AppState::new(Arc::new(sink), handle.clone());
+    patina_core::player::enable_video_view();
     handle.spawn(patina_core::session::restore(app.clone()));
+    let checking = app.clone();
+    handle.spawn(async move {
+        if checking.settings().player.check_updates
+            && let Ok(note) = patina_core::ops::setup::latest_release().await
+            && note != "Up to date"
+        {
+            checking.toast(note);
+        }
+    });
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);

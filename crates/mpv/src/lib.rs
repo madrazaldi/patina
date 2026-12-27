@@ -4,6 +4,7 @@
 //! user's normal configuration directory (`~/.config/mpv` on macOS/Linux,
 //! `%APPDATA%\mpv` on Windows), including scripts, input.conf and mpv.conf.
 
+pub mod embedded;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -80,12 +81,36 @@ fn which(name: &str) -> Option<String> {
 
 /// Check that mpv can be executed and return its version line.
 pub async fn probe(program: &str) -> Result<String> {
-    let out = Command::new(program)
-        .arg("--version")
-        .output()
+    let out = tokio::time::timeout(Duration::from_secs(5), Command::new(program).kill_on_drop(true).arg("--version").output())
         .await
+        .map_err(|_| Error::Command("mpv version check timed out".into()))?
         .map_err(|source| Error::Spawn { program: program.into(), source })?;
-    Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("mpv").to_string())
+    if !out.status.success() {
+        return Err(Error::Command(format!("mpv --version exited with {}", out.status)));
+    }
+    let line = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").to_owned();
+    check_version(&line)?;
+    Ok(line)
+}
+
+fn check_version(line: &str) -> Result<()> {
+    let mut fields = line.split_whitespace();
+    let name = fields.next();
+    let mut numbers = fields.next().unwrap_or("").trim_start_matches('v').split('.').map(|v| v.parse::<u32>().ok());
+    match (name, numbers.next().flatten(), numbers.next().flatten()) {
+        (Some("mpv"), Some(major), Some(minor)) if (major, minor) >= (0, 38) => Ok(()),
+        _ => Err(Error::Command("Install mpv 0.38 or newer and select its executable in Settings → Player".into())),
+    }
+}
+
+#[test]
+fn supported_versions() {
+    for v in ["mpv v0.38.0", "mpv 0.41.0-rc1", "mpv 1.0.0"] {
+        assert!(check_version(v).is_ok());
+    }
+    for v in ["mpv 0.37.0", "", "other 1.0"] {
+        assert!(check_version(v).is_err());
+    }
 }
 
 /// Events from mpv.
@@ -108,6 +133,7 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value,
 
 /// A running mpv instance, or a player that speaks its IPC (see [`Mpv::attach`]).
 pub struct Mpv {
+    pub surface: Option<Arc<embedded::Surface>>,
     writer: Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
     pending: Pending,
     next_id: AtomicU64,
@@ -147,7 +173,7 @@ impl Mpv {
             });
         }
 
-        let (reader, writer) = match connect(&socket, &mut child).await {
+        let (reader, writer) = match connect(&socket, Some(&mut child)).await {
             Ok(io) => io,
             Err(e) => {
                 let _ = child.kill().await;
@@ -193,6 +219,7 @@ impl Mpv {
             let _ = closed_tx.send(true);
         });
         let mpv = Arc::new(Mpv {
+            surface: None,
             writer: Mutex::new(writer),
             pending,
             next_id: AtomicU64::new(1),
@@ -488,9 +515,11 @@ fn private_dir(_base: &std::path::Path, _pid: u32) -> Option<PathBuf> {
 type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 type Writer = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 
-async fn connect(socket: &PathBuf, child: &mut Child) -> Result<(Reader, Writer)> {
+async fn connect(socket: &PathBuf, mut child: Option<&mut Child>) -> Result<(Reader, Writer)> {
     for _ in 0..100 {
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Some(child) = child.as_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
             return Err(Error::Closed);
         }
         #[cfg(unix)]

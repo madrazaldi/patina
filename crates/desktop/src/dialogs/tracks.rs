@@ -359,7 +359,7 @@ impl Render for TrackDialog {
                 .items_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(gpui_kit::component::spinner::Spinner::new())
+                .child(crate::widgets::Spinner::new())
                 .child("Reading tracks from every episode…")
                 .into_any_element()
         };

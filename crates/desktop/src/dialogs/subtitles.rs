@@ -1,7 +1,7 @@
 //! Online subtitle search for a movie or episode.
 
 use crate::prelude::*;
-use gpui_kit::component::spinner::Spinner;
+use crate::widgets::Spinner;
 use patina_plex::{Metadata, Stream};
 
 use super::form::{self, Guard, Modal};

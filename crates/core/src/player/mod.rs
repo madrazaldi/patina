@@ -35,6 +35,29 @@ use crate::state::{AppState, NowPlaying, QueueItem, QueueView, SkipMarker};
 mod edit;
 mod events;
 mod files;
+static VIDEO_VIEW: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+pub fn enable_video_view() {
+    let _ = VIDEO_VIEW.set(());
+}
+fn has_surface() -> bool {
+    VIDEO_VIEW.get().is_some()
+}
+pub fn integrated(app: &AppState) -> bool {
+    app.player.active.lock().unwrap().as_ref().is_some_and(|m| m.surface.is_some())
+}
+pub fn frame(app: &AppState) -> Option<(u32, u32, Vec<u8>)> {
+    let active = app.player.active.lock().ok()?;
+    let frame = active.as_ref()?.surface.as_ref()?.take()?;
+    Some((patina_mpv::embedded::WIDTH, patina_mpv::embedded::HEIGHT, frame))
+}
+
+/// mpv EDL lengths are in UTF-8 bytes. Escape separators even in local filenames.
+pub fn join_parts(paths: &[String]) -> String {
+    if let [only] = paths {
+        return only.clone();
+    }
+    format!("edl://{}", paths.iter().map(|s| format!("%{}%{}", s.len(), s)).collect::<Vec<_>>().join(";"))
+}
 mod media;
 mod queue;
 mod run;
@@ -333,6 +356,46 @@ pub fn shutdown(app: &AppState) {
         }
         crate::report::flush(app, Duration::from_secs(5)).await;
     });
+}
+
+/// Fixed commands shared by the integrated and external players.
+#[derive(Clone, Copy)]
+pub enum Adjustment {
+    Audio,
+    Subtitle,
+    Delay(f64),
+    Scale(f64),
+    Contrast,
+    Stats,
+    Floating,
+}
+
+pub fn adjust(app: &AppState, action: Adjustment) {
+    let Some(mpv) = app.player.active.lock().unwrap().clone() else { return };
+    let host = app.clone();
+    app.spawn(async move {
+        let args = match action {
+            Adjustment::Audio => vec![json!("cycle"), json!("aid")],
+            Adjustment::Subtitle => vec![json!("cycle"), json!("sid")],
+            Adjustment::Delay(n) => vec![json!("add"), json!("sub-delay"), json!(n)],
+            Adjustment::Scale(n) => vec![json!("add"), json!("sub-scale"), json!(n)],
+            Adjustment::Contrast => vec![json!("cycle-values"), json!("sub-color"), json!("#FFFF00"), json!("#FFFFFF")],
+            Adjustment::Stats => vec![json!("script-binding"), json!("stats/display-stats-toggle")],
+            Adjustment::Floating => {
+                let on = mpv.get_property("ontop").await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                let _ = mpv.set_property("border", on).await;
+                let _ = mpv.set_property("window-scale", if on { 1.0 } else { 0.35 }).await;
+                vec![json!("cycle"), json!("ontop")]
+            }
+        };
+        if let Err(e) = mpv.command(args).await {
+            host.error(e);
+        }
+    });
+}
+
+pub fn speed_key(scope: &Scope, item: &Metadata) -> Option<String> {
+    Some(crate::offline::digest(&format!("{}:{}:{}", scope.account, scope.server, item.grandparent_rating_key.as_ref()?)))
 }
 
 #[cfg(test)]

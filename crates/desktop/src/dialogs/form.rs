@@ -3,7 +3,7 @@
 
 use crate::prelude::*;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
+use crate::widgets::Spinner;
 
 use crate::store::store;
 

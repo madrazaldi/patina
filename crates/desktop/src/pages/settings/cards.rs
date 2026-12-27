@@ -29,11 +29,42 @@ impl Settings {
                 })
                 .into_any_element()
         };
-        let toggles: [(&'static str, &str, &str, bool, SetFlag); 4] = [
-            ("continuous", "Autoplay next episode", "Queue the following episodes when you play one.", p.continuous, |p, v| p.continuous = v),
-            ("sync_streams", "Sync audio & subtitle tracks", "Start with the tracks selected in Plex, and remember tracks you switch to in mpv.", p.sync_streams, |p, v| p.sync_streams = v),
-            ("auto_skip_intro", "Skip intros automatically", "Uses Plex intro markers. Otherwise press the skip key when prompted.", p.auto_skip_intro, |p, v| p.auto_skip_intro = v),
-            ("auto_skip_credits", "Skip credits automatically", "Jumps past credits, or straight to the next episode.", p.auto_skip_credits, |p, v| p.auto_skip_credits = v),
+        let toggles: [(&'static str, &str, &str, bool, SetFlag); 7] = [
+            (
+                "integrated",
+                "Integrated player · Experimental",
+                "Render video inside Patina using libmpv 2. Applies on next play.",
+                p.integrated,
+                |p, v| p.integrated = v,
+            ),
+            ("updates", "Check for updates", "Look for stable releases on GitHub at startup.", p.check_updates, |p, v| p.check_updates = v),
+            ("wifi", "Wi-Fi downloads only", "Wait when the default network is not Wi-Fi or cannot be identified.", p.wifi_only, |p, v| {
+                p.wifi_only = v
+            }),
+            ("continuous", "Autoplay next episode", "Queue the following episodes when you play one.", p.continuous, |p, v| {
+                p.continuous = v
+            }),
+            (
+                "sync_streams",
+                "Sync audio & subtitle tracks",
+                "Start with the tracks selected in Plex, and remember tracks you switch to in mpv.",
+                p.sync_streams,
+                |p, v| p.sync_streams = v,
+            ),
+            (
+                "auto_skip_intro",
+                "Skip intros automatically",
+                "Uses Plex intro markers. Otherwise press the skip key when prompted.",
+                p.auto_skip_intro,
+                |p, v| p.auto_skip_intro = v,
+            ),
+            (
+                "auto_skip_credits",
+                "Skip credits automatically",
+                "Jumps past credits, or straight to the next episode.",
+                p.auto_skip_credits,
+                |p, v| p.auto_skip_credits = v,
+            ),
         ];
         let thresholds = THRESHOLDS.iter().map(|t| ((t * 100.).round() as i64, format!("{}%", (t * 100.).round()))).collect();
         let threshold = (p.watched_threshold * 100.).round() as i64;
@@ -210,8 +241,38 @@ impl Settings {
                 .child(div().size_5().rounded_full().bg(theme::hex(&color)))
         }));
         card("Appearance", None, None, cx)
-            .child(row(true, "Accent", Some("Used sparingly: progress, watched marks and focus.".into()), None, Some(swatches.into_any_element()), cx))
-            .child(row(false, "Poster size", Some(format!("{size}px").into()), None, Some(div().w(px(224.)).child(Slider::new(&self.poster)).into_any_element()), cx))
+            .child(row(
+                true,
+                "Accent",
+                Some("Used sparingly: progress, watched marks and focus.".into()),
+                None,
+                Some(swatches.into_any_element()),
+                cx,
+            ))
+            .child(row(
+                false,
+                "Reduce motion",
+                Some("Use static loading indicators.".into()),
+                None,
+                Some(
+                    Switch::new("reduce-motion")
+                        .checked(s.settings.ui.reduce_motion)
+                        .on_click(|on, _, cx| {
+                            let enabled = *on;
+                            store(cx).update(cx, |s, cx| s.update_ui(cx, move |ui| ui.reduce_motion = enabled));
+                        })
+                        .into_any_element(),
+                ),
+                cx,
+            ))
+            .child(row(
+                false,
+                "Poster size",
+                Some(format!("{size}px").into()),
+                None,
+                Some(div().w(px(224.)).child(Slider::new(&self.poster).accessibility_label("Poster size")).into_any_element()),
+                cx,
+            ))
             .child(row(
                 false,
                 "Hide spoilers",

@@ -61,9 +61,13 @@ pub fn enqueue(item: &Metadata, next: bool, cx: &mut App) {
 
 /// Download an item, or every episode/track below it, for offline playback.
 pub fn download(item: &Metadata, cx: &mut App) {
+    download_version(item, None, cx)
+}
+
+pub fn download_version(item: &Metadata, version: Option<usize>, cx: &mut App) {
     let app = core(cx);
     let key = item.rating_key().to_string();
-    act_then(cx, async move { downloads::enqueue(&app, &key).await }, |n, cx| {
+    act_then(cx, async move { downloads::enqueue_version(&app, &key, version, None).await }, |n, cx| {
         toast(
             cx,
             match n {

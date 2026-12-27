@@ -99,8 +99,10 @@ struct HomeScreen: View {
             }
         }
         .refreshable { await hubs.refresh() }
+        .onChange(of: layout.unified) { Task { await hubs.refresh() } }
+        .onChange(of: layout.discovery) { Task { await hubs.refresh() } }
         .task(id: store.revision) {
-            await hubs.load(at: store.revision) { try await Commands.homeHubs(store.app) }
+            await hubs.load(at: store.revision) { try await Commands.homeHubs(store.app, layout: store.homeLayout) }
         }
     }
 
@@ -315,6 +317,20 @@ struct CustomizeHomeSheet: View {
         NavigationStack {
             List {
                 Section {
+                    Toggle("Combine servers", isOn: Binding(
+                        get: { layout.unified },
+                        set: { value in
+                            var l = layout
+                            l.unified = value
+                            store.saveHomeLayout(l)
+                        }))
+                    Toggle("Tonight’s picks and saved views", isOn: Binding(
+                        get: { layout.discovery },
+                        set: { value in
+                            var l = layout
+                            l.discovery = value
+                            store.saveHomeLayout(l)
+                        }))
                     Toggle(
                         "Compact Continue Watching",
                         isOn: Binding(
@@ -359,7 +375,7 @@ struct CustomizeHomeSheet: View {
             }
             .task {
                 do {
-                    hubs = try await Commands.homeHubs(store.app)
+                    hubs = try await Commands.homeHubs(store.app, layout: store.homeLayout)
                 } catch {
                     self.error = errorText(error)
                 }

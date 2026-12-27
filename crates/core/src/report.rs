@@ -8,7 +8,7 @@
 //!
 //! * progress checkpoints for the same item collapse into the newest one;
 //! * the final `stopped` report replaces the pending progress it supersedes and
-//!   is never dropped (it, scrobbles and stream choices are retried);
+//!   is persisted for reconciliation when the in-memory retries run out;
 //! * a progress report is never sent after a newer report of the same item was
 //!   queued, and requests that hang are cut off after a timeout.
 
@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Timeline(TimelineUpdate),
+    Final(TimelineUpdate, Box<crate::offline::Progress>),
     Scrobble { rating_key: String },
     Streams { part_id: i64, audio: Option<i64>, subtitle: Option<i64> },
     PlayQueue(QueueOp),
@@ -46,7 +47,7 @@ impl Op {
     /// The item a timeline report or scrobble is about.
     fn subject(&self) -> Option<&str> {
         match self {
-            Op::Timeline(u) => Some(&u.rating_key),
+            Op::Timeline(u) | Op::Final(u, _) => Some(&u.rating_key),
             Op::Scrobble { rating_key } => Some(rating_key),
             _ => None,
         }
@@ -61,6 +62,7 @@ impl Op {
         match self {
             Op::Timeline(u) => u.state == TimelineState::Stopped,
             Op::Scrobble { .. } | Op::Streams { .. } | Op::PlayQueue(_) | Op::StopTranscode(_) => true,
+            Op::Final(..) => false, // retry via durable sync, checking newer server activity first
             Op::PingTranscode(_) => false,
         }
     }
@@ -102,7 +104,7 @@ impl<T: PartialEq> Pending<T> {
     pub fn push(&mut self, target: T, op: Op) {
         let job = Job { target, op, attempts: 0, not_before: None };
         match &job.op {
-            Op::Timeline(_) => {
+            Op::Timeline(_) | Op::Final(..) => {
                 // Fold into the last pending job about this item when that is
                 // progress: only the newest checkpoint (or the final stop) matters.
                 let last = self.jobs.iter().rposition(|j| j.target == job.target && j.op.subject() == job.op.subject());
@@ -280,6 +282,7 @@ struct PlexSink;
 impl Sink<PlexServer> for PlexSink {
     async fn send(&self, server: &PlexServer, op: &Op) -> Result<(), String> {
         let result = match op {
+            Op::Final(u, p) => return crate::offline::deliver(server, u, p).await.map_err(|e| e.to_string()),
             Op::Timeline(update) => server.timeline(update).await,
             Op::Scrobble { rating_key } => server.scrobble(rating_key).await,
             Op::Streams { part_id, audio, subtitle } => server.select_streams(*part_id, *audio, *subtitle, true).await,
@@ -334,7 +337,7 @@ mod tests {
     fn times(p: &Pending<&'static str>) -> Vec<(String, i64, TimelineState)> {
         p.ops()
             .filter_map(|o| match o {
-                Op::Timeline(u) => Some((u.rating_key.clone(), u.time_ms, u.state)),
+                Op::Timeline(u) | Op::Final(u, _) => Some((u.rating_key.clone(), u.time_ms, u.state)),
                 _ => None,
             })
             .collect()

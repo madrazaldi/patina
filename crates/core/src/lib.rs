@@ -28,6 +28,7 @@ pub mod storage;
 pub mod offline;
 pub mod tracks;
 pub mod undo;
+mod vault;
 
 pub use state::{AppState, CoreEvent, EventSink};
 

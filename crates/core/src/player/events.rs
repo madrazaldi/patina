@@ -240,7 +240,40 @@ impl Player {
                 self.begin_item_state();
             }
             Event::FileLoaded => {
+                let subsequent = self.played_any;
                 self.played_any = true;
+                if let Some(c) = self.cur.as_ref()
+                    && c.item.kind() == "episode"
+                {
+                    let p = self.app.settings().player;
+                    if let Some(key) = self.scope.as_ref().and_then(|scope| speed_key(scope, &c.item))
+                        && let Some(speed) = p.show_speeds.get(&key)
+                    {
+                        let _ = self.mpv.set_property("speed", speed.clamp(0.25, 4.)).await;
+                    }
+                    if subsequent && p.intermission_seconds > 0 {
+                        let seconds = p.intermission_seconds.min(3600);
+                        let _ = self.mpv.set_pause(true).await;
+                        self.app.toast(format!("Intermission · {seconds}s. Press Play to continue now."));
+                        let mpv = self.mpv.clone();
+                        let id = c.mpv_id;
+                        self.app.spawn(async move {
+                            for _ in 0..seconds {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                if mpv.get_property("pause").await.ok().and_then(|v| v.as_bool()) != Some(true) {
+                                    return;
+                                }
+                                if let Some(id) = id {
+                                    let Some(pos) = mpv.get_property("playlist-pos").await.ok().and_then(|v| v.as_i64()) else { return };
+                                    if mpv.get_property(&format!("playlist/{pos}/id")).await.ok().and_then(|v| v.as_i64()) != Some(id) {
+                                        return;
+                                    }
+                                }
+                            }
+                            let _ = mpv.set_pause(false).await;
+                        });
+                    }
+                }
                 self.failures_in_a_row = 0;
                 let loaded_key = self.cur.as_ref().and_then(|c| c.item.rating_key.clone());
                 if failure::current(&self.app).is_some_and(|f| f.item.rating_key != loaded_key) {
@@ -435,20 +468,42 @@ impl Player {
 
     /// An item ended (or was left). Never waits for Plex: the reports go to the worker.
     pub(super) fn finish(&self, c: &Current, completed: bool) {
-        if !self.reports() {
+        if !self.reports() || (!c.loaded && !completed && c.time_ms == 0) {
             return;
         }
         let progress = if c.duration_ms > 0 { c.time_ms as f64 / c.duration_ms as f64 } else { 0.0 };
         let watched = completed || c.reached_end || progress >= self.settings.watched_threshold;
         let time_ms = if watched && c.duration_ms > 0 { c.duration_ms } else { c.time_ms };
-        if let Some(op) = timeline_at(c, TimelineState::Stopped, time_ms) {
+        let mut staged = false;
+        if let Some(Op::Timeline(u)) = timeline_at(c, TimelineState::Stopped, time_ms) {
+            let op = if let Some(scope) = &self.scope {
+                match crate::offline::stage(scope, &u, watched) {
+                    Ok(p) => {
+                        staged = true;
+                        Op::Final(u, Box::new(p))
+                    }
+                    Err(e) => {
+                        self.app.error(format!("Could not save pending progress: {e}"));
+                        Op::Timeline(u)
+                    }
+                }
+            } else {
+                Op::Timeline(u)
+            };
             reporter(&self.app).send(self.server.clone(), op);
         }
-        if watched && let Some(rk) = c.item.rating_key.as_deref() {
+        if watched
+            && !staged
+            && let Some(rk) = c.item.rating_key.as_deref()
+        {
             reporter(&self.app).send(self.server.clone(), Op::Scrobble { rating_key: rk.to_string() });
         }
         if let (Some(scope), Some(rk)) = (&self.scope, c.item.rating_key.as_deref()) {
-            let saved = if watched { recovery::clear_checkpoint(scope, rk) } else { recovery::save_checkpoint(scope, rk, c.time_ms, c.duration_ms) };
+            let saved = if watched && staged {
+                recovery::clear_checkpoint(scope, rk)
+            } else {
+                recovery::save_checkpoint(scope, rk, c.time_ms, c.duration_ms)
+            };
             if let Err(e) = saved {
                 tracing::debug!("could not update the playback position: {e:#}");
             }

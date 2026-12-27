@@ -8,7 +8,34 @@ pub mod row;
 use crate::prelude::*;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::AlertDialog;
-use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable, Size, spinner::Spinner as AnimatedSpinner};
+
+#[derive(IntoElement)]
+pub(crate) struct Spinner(AnimatedSpinner);
+
+impl Spinner {
+    pub(crate) fn new() -> Self {
+        Self(AnimatedSpinner::new())
+    }
+    pub(crate) fn color(self, color: Hsla) -> Self {
+        Self(self.0.color(color))
+    }
+}
+impl Sizable for Spinner {
+    fn with_size(self, size: impl Into<Size>) -> Self {
+        Self(self.0.with_size(size))
+    }
+}
+
+impl RenderOnce for Spinner {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if crate::store::store(cx).read(cx).settings.ui.reduce_motion {
+            div().text_xs().child("Loading…").into_any_element()
+        } else {
+            self.0.into_any_element()
+        }
+    }
+}
 use gpui_kit::component::{Icon, h_flex, v_flex};
 
 pub use card::Card;

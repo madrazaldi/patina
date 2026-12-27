@@ -11,7 +11,7 @@ A Plex client with desktop and terminal front ends that share one config, sign-i
 - **Patina desktop** (`crates/desktop`, binary `patina`), a native desktop app on [GPUI](https://www.gpui.rs) and [gpui-kit](https://github.com/longbridge/gpui-kit), built directly on the Rust backend (`patina-core`).
 - **patina-tui**, a keyboard-driven terminal client with Miller columns, plus a scriptable CLI with `--json` output. See [Terminal client](#terminal-client-patina-tui).
 
-All of them play everything in **mpv**. mpv starts normally, so it reads your own `mpv.conf`, `input.conf`, scripts and shaders from mpv's default config directory (`~/.config/mpv` on macOS/Linux, `%APPDATA%\mpv` on Windows). They share one config file, sign-in and downloads, and can run at the same time.
+Desktop and terminal use **mpv** by default. Desktop also offers experimental in-app playback via libmpv 2. mpv starts normally, so it reads your own `mpv.conf`, `input.conf`, scripts and shaders from mpv's default config directory (`~/.config/mpv` on macOS/Linux, `%APPDATA%\mpv` on Windows). They share one config file, sign-in and downloads, and can run at the same time.
 
 ![Patina desktop: Home](docs/screenshots/home.webp)
 
@@ -28,6 +28,12 @@ All of them play everything in **mpv**. mpv starts normally, so it reads your ow
 
 <sub>Screenshots use the bundled mock server (`tools/mock_pms.py`) with placeholder artwork.</sub>
 
+## Player, discovery and offline guide
+
+See [Playback and library guide](docs/playback-and-library.md) for integrated playback, unified Home, recommendations, personal statistics, download scheduling, credential storage and troubleshooting. See [Release and verification](docs/release-and-verification.md) for installers and the test matrix.
+
+The [iOS and iPadOS app](ios) uses SwiftUI and AetherEngine over the shared Rust core. It is built from source with Xcode. Desktop and terminal can use the same Plex account independently.
+
 ## Install
 
 Download the latest build from [Releases](https://github.com/madrazaldi/patina/releases/latest). Each release lists `SHA256SUMS` for its files.
@@ -41,7 +47,7 @@ Download the latest build from [Releases](https://github.com/madrazaldi/patina/r
 
 Install [mpv](https://mpv.io/installation/) too (0.38 or later): Patina plays everything in it.
 
-The macOS builds are not notarized, so Gatekeeper blocks them the first time. Run `xattr -d com.apple.quarantine patina` (or `patina-tui`) on the binary, or open it from Finder with right-click → Open.
+The release workflow also builds desktop installers for Debian, Windows and macOS. Check the release notes for signing status. Gatekeeper may block unnotarized builds.
 
 To build from source instead, see [Build & run](#build--run).
 
@@ -84,7 +90,7 @@ The desktop app and the terminal client have the same features; the terminal cli
 - Near the end of an episode (or in its closing credits) the app shows **Up next**, with **Play now** and **Stop after this**.
 - Synced **lyrics** for tracks that have them.
 - Playback resumes where you left off. Progress is reported to Plex every 10 seconds and whenever you pause or resume. Items are marked watched when they finish or pass the watched threshold.
-- **Reporting never holds playback up.** Progress, pause, stop and track-choice updates go to Plex from a background worker, in order. A slow or unreachable server delays them, never mpv or the queue; progress updates are collapsed while one is in flight, and the final "stopped" update is always delivered (retried, and flushed on exit).
+- **Reporting never holds playback up.** Progress, pause, stop and track-choice updates go to Plex from a background worker, in order. A slow or unreachable server delays them, never mpv or the queue; progress updates are collapsed while one is in flight, and pending final progress is persisted for reconciliation after reconnecting to the original account and server.
 - **When playback fails** you get the reason (from mpv or the connection), not a silent stop, with the actions that make sense: **Try again** (from where it stopped), **another version** of the item, or a **lower quality** transcode. It covers failures before anything loads and ones mid-playback. A failure caused by the connection is retried automatically once the connection is back.
 - **Player controls:** volume and mute, speed (0.25x to 4x), chapters, repeat (off, all, one) and a sleep timer (15 to 90 minutes, or at the end of the current item). They live in the player panel of the desktop app and on keys in the terminal client. Volume, mute and repeat carry over from one item to the next.
 - **Diagnostics:** the player panel shows whether playback is buffering and how much is buffered, the hardware decoder in use, dropped frames, and whether the server is reached locally, remotely or through the Plex relay.
@@ -97,7 +103,7 @@ The desktop app and the terminal client have the same features; the terminal cli
 
 ## Requirements
 
-- Rust 1.85+ (edition 2024). On Linux the desktop app also needs the GPUI system libraries (Debian/Ubuntu: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1`)
+- Rust 1.92+ (edition 2024). On Linux the desktop app also needs the GPUI system libraries (Debian/Ubuntu: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev libvulkan1`)
 - mpv 0.38+ on `PATH` (or installed with Homebrew or as `/Applications/mpv.app`), or set its path in **Settings → Player**
 
 ## Build & run
@@ -117,7 +123,7 @@ cargo run -p patina-tui -- libraries     # a CLI subcommand
 cargo install --path crates/tui          # installs `patina-tui` into ~/.cargo/bin
 ```
 
-Settings are stored in `~/.config/patina/config.toml` (or `$XDG_CONFIG_HOME/patina`; Windows: the platform config dir). Both front ends use this file, so signing in once signs in both, and settings changed in one show up in the other. Cross-process locks and atomic replacement protect settings, download state and offline progress; one process owns the download worker at a time. The file holds your auth token, so it is written with mode 0600. Downloads are listed in `downloads.json` next to it and show up in both front ends. Artwork is cached in the platform cache directory.
+Settings are stored in `~/.config/patina/config.toml` (or `$XDG_CONFIG_HOME/patina`; Windows: the platform config dir). Both front ends use this file, so signing in once signs in both, and settings changed in one show up in the other. Cross-process locks and atomic replacement protect settings, download state and offline progress; one process owns the download worker at a time. The private settings file holds credentials by default. Run `patina-tui credentials system` to move them into the operating system credential store. Downloads are listed in `downloads.json` next to it and show up in both front ends. Artwork is cached in the platform cache directory.
 
 Logging: `PATINA_LOG=debug cargo run -p patina-desktop` (the desktop app logs to stderr). The terminal client logs to `patina-tui.log` in the platform data directory, never to the terminal, and reads the same `PATINA_LOG`.
 

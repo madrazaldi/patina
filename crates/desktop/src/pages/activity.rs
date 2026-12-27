@@ -75,6 +75,7 @@ pub struct Activity {
     sessions: Load<Vec<Metadata>>,
     sessions_stale: Option<Vec<Metadata>>,
     history: Load<Rc<HistoryPage>>,
+    summary: Option<patina_core::ops::insights::Summary>,
     history_stale: Option<Rc<HistoryPage>>,
     transcodes: Load<Vec<TranscodeSession>>,
     transcodes_stale: Option<Vec<TranscodeSession>>,
@@ -102,6 +103,7 @@ impl Activity {
             sessions: Load::Loading,
             sessions_stale: None,
             history: Load::Loading,
+            summary: None,
             history_stale: None,
             transcodes: Load::Loading,
             transcodes_stale: None,
@@ -372,7 +374,68 @@ impl Activity {
                     .disabled(!h.has_more)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_page(page + 1, cx))),
             );
-        v_flex().child(rows).child(pager).into_any_element()
+        v_flex()
+            .gap_3()
+            .child(Button::new("personal-stats").outline().label("My watch statistics").on_click(cx.listener(|_, _, _, cx| {
+                let app = core(cx);
+                let scope = patina_core::prefs::current_scope(&app);
+                cx.spawn(async move |this, cx| {
+                    let summary = bg(async move { patina_core::ops::insights::history(&app, None).await }).await;
+                    let _ = this.update(cx, |a, cx| {
+                        if patina_core::prefs::current_scope(&core(cx)) == scope {
+                            match summary {
+                                Ok(v) => a.summary = Some(v),
+                                Err(e) => store::error(cx, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            })))
+            .when_some(self.summary.as_ref(), |d, s| {
+                let mut stats = v_flex().gap_2().p_3().child(format!(
+                    "{} plays · {} rewatches · {:.1} estimated hours",
+                    s.plays,
+                    s.rewatches,
+                    s.estimated_minutes as f64 / 60.
+                ));
+                if s.known_completion > 0 {
+                    stats = stats.child(format!("Completion {:.0}%", 100. * s.completed as f64 / s.known_completion as f64));
+                }
+                for (label, map) in [("Movies", &s.movies), ("Shows", &s.shows), ("Genres", &s.genres)] {
+                    let names =
+                        patina_core::ops::insights::ranked(map).into_iter().take(4).map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>();
+                    if !names.is_empty() {
+                        stats = stats.child(div().text_sm().child(format!("{label} · {}", names.join(", "))));
+                    }
+                }
+                for (year, min) in s.years.iter().rev().take(5) {
+                    stats = stats.child(format!("{year} · {:.1} hours", *min as f64 / 60.));
+                }
+                for (month, minutes) in s.months.iter().rev().take(12) {
+                    let tint = theme.primary;
+                    stats = stats.child(
+                        h_flex()
+                            .gap_1()
+                            .text_xs()
+                            .child(month.clone())
+                            .children((1..=31).map(|day| {
+                                let n = s.days.get(&format!("{month}-{day:02}")).copied().unwrap_or(0);
+                                div().size_2().rounded(px(2.)).bg(if n == 0 {
+                                    theme.muted
+                                } else {
+                                    tint.opacity((0.3 + n as f32 / 250.).min(1.))
+                                })
+                            }))
+                            .child(format!(" {:.1} h", *minutes as f64 / 60.)),
+                    );
+                }
+                d.child(stats)
+            })
+            .child(rows)
+            .child(pager)
+            .into_any_element()
     }
 
     fn tasks_view(&self, cx: &mut Context<Self>) -> AnyElement {

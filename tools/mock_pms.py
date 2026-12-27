@@ -103,7 +103,7 @@ def stream_list(part_id):
 def media_for(rk):
     part_id = int(rk)
     hd = SEED > 0
-    return [{
+    versions = [{
         "id": part_id, "duration": 180000, "bitrate": 12400 if hd else 6200, "width": 1920 if hd else 1280,
         "height": 1080 if hd else 720, "aspectRatio": 1.78,
         "audioChannels": 6 if hd else 2, "audioCodec": "aac", "videoCodec": "hevc" if hd else "h264",
@@ -113,6 +113,19 @@ def media_for(rk):
                   "file": f"/media/movies/{rk}.mkv", "size": media_size("movie.mkv") * (4 if hd else 1),
                   "container": "mkv", "Stream": stream_list(part_id)}],
     }]
+    # Optional two-version fixture for the end-to-end transfer checks.
+    if os.environ.get("PATINA_MOCK_SPLIT") and str(rk) == "100":
+        import copy
+        split = copy.deepcopy(versions[0])
+        split.update(id=9000, videoResolution="1080")
+        split["Part"].append(copy.deepcopy(split["Part"][0]))
+        for number, part in enumerate(split["Part"]):
+            part.update(id=9000 + number, duration=2000, key=f"/library/parts/{9000+number}/1700000000/file.mkv")
+            part["Stream"] = [s for s in part["Stream"] if s["streamType"] != 3]
+            part["Stream"].append({"id": 8000 + number, "streamType": 3, "selected": True,
+                                   "codec": "srt", "languageCode": "eng", "key": f"/library/streams/{8000+number}"})
+        versions.append(split)
+    return versions
 
 
 def title_index(i):
@@ -771,7 +784,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(mc())
         m = re.fullmatch(r"/library/streams/(\d+)", p)
         if m:
-            body = lyrics(int(m.group(1))).encode()
+            if os.environ.get("PATINA_MOCK_SPLIT") and m.group(1) in ("8000", "8001"):
+                body = b"1\n00:00:00,100 --> 00:00:01,800\nOffline subtitle\n\n"
+            else:
+                body = lyrics(int(m.group(1))).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

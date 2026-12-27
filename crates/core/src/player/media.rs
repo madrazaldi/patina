@@ -60,6 +60,15 @@ pub(super) fn media_url(server: &PlexServer, item: &Metadata, media_index: usize
         let url = server.transcode_url(key, &opts)?;
         return Ok(Loaded { url: url.to_string(), transcode_session: Some(session) });
     }
+    if let Some(media) = item.media.get(media_index).filter(|m| m.parts.len() > 1) {
+        anyhow::ensure!(!crate::platform::embedded(), "Split media requires desktop mpv");
+        let paths = media
+            .parts
+            .iter()
+            .map(|p| -> Result<String> { Ok(server.url(p.key.as_deref().ok_or_else(|| anyhow!("Missing part"))?)?.to_string()) })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Loaded { url: join_parts(&paths), transcode_session: None });
+    }
     let part = part_of(item, media_index).ok_or_else(|| anyhow!("\"{}\" has no playable file", item.title()))?;
     let key = part.key.as_deref().ok_or_else(|| anyhow!("media part has no key"))?;
     Ok(Loaded { url: server.url(key)?.to_string(), transcode_session: None })

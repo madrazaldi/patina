@@ -282,6 +282,9 @@ pub fn matches(item: &Metadata, q: &PickQuery) -> bool {
         (PickKind::Movie, "movie") | (PickKind::Show, "show") | (PickKind::Any, "movie" | "show") => {}
         _ => return false,
     }
+    if item.user_rating.is_some_and(|rating| rating <= 3.0) {
+        return false;
+    }
     if q.unwatched && !has_unwatched(item) {
         return false;
     }

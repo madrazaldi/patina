@@ -29,6 +29,12 @@ pub fn now_playing_bar(window: &mut Window, cx: &mut App) -> AnyElement {
 
 pub(super) struct Bar {
     /// The fraction under the pointer while scrubbing, held after release until playback catches up.
+    preview: Option<std::sync::Arc<RenderImage>>,
+    preview_time: Option<(u64, i64)>,
+    preview_task: Option<Task<()>>,
+    frame_uid: Option<u64>,
+    frame: Option<std::sync::Arc<RenderImage>>,
+    mini: bool,
     pub(super) scrub: Option<f32>,
     pub(super) scrubbing: bool,
     /// Bumped with each seek so an older timer doesn't drop a newer target.
@@ -47,6 +53,12 @@ impl Bar {
         let ticker = store(cx).read(cx).ticker.clone();
         let subs = vec![cx.observe(&store(cx), |this: &mut Self, _, cx| this.follow(cx)), cx.observe(&ticker, |this: &mut Self, _, cx| this.follow(cx))];
         Self {
+            preview: None,
+            preview_time: None,
+            preview_task: None,
+            frame_uid: None,
+            frame: None,
+            mini: false,
             scrub: None,
             scrubbing: false,
             seek_gen: 0,
@@ -116,6 +128,9 @@ impl Bar {
             return;
         }
         self.scrubbing = false;
+        self.preview_task = None;
+        self.preview_time = None;
+        self.preview = None;
         let Some(np) = store(cx).read(cx).now_playing.clone() else { return };
         if let Some(f) = self.scrub {
             self.seek_to((f as f64 * np.duration_ms as f64) as i64, np.duration_ms, cx);
@@ -144,14 +159,48 @@ impl Bar {
         self.seek_to(to.clamp(0, (np.duration_ms - 1000).max(0)), np.duration_ms, cx);
     }
 
-    pub(super) fn seek_line(&self, np: &NowPlaying, position: i64, tint: Hsla, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn seek_line(&mut self, np: &NowPlaying, position: i64, tint: Hsla, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let pct = if np.duration_ms > 0 { (position as f32 / np.duration_ms as f32).clamp(0., 1.) } else { 0. };
         let scrubbing = self.scrub.is_some();
+        let ms = (position / 2000) * 2000;
+        if self.scrubbing
+            && !np.local
+            && self.preview_time != Some((np.uid, ms))
+            && let Some(id) = np.item.media.first().and_then(|m| m.parts.first()).and_then(|p| p.id)
+        {
+            let app = core(cx);
+            let item = np.item.clone();
+            self.preview_time = Some((np.uid, ms));
+            self.preview_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(90)).await;
+                let image = bg(async move {
+                    let server = patina_core::servers::server_of(&app, &item).await.ok()?;
+                    let (bytes, _) = server.bytes(&format!("/library/parts/{id}/indexes/sd/{ms}"), &Default::default()).await.ok()?;
+                    crate::art::decode(&bytes)
+                })
+                .await;
+                let _ = this.update(cx, |b, cx| {
+                    b.preview = image;
+                    cx.notify();
+                });
+            }));
+        }
         let focused = self.focus.is_focused(window);
         let line2 = cx.theme().input;
         let (seek_bounds, weak) = (self.seek_bounds.clone(), cx.entity().downgrade());
         div()
             .id("seek")
+            .when_some(self.preview.clone(), |d, image| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.))
+                        .left(relative(pct.clamp(0., 0.8)))
+                        .w(px(160.))
+                        .h(px(90.))
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                )
+            })
             .group("seek")
             .absolute()
             .top(px(-5.))
@@ -269,6 +318,7 @@ impl Render for Bar {
         let playback = s.playback.clone();
         let tint = s.tint();
         let signed_in = s.session.is_some();
+        let integrated = player::integrated(&core(cx));
         let is_track = np.item.kind() == "track";
         let panel = match s.panel {
             Some(Panel::Queue) if queue.is_some() => Some(Panel::Queue),
@@ -429,19 +479,66 @@ impl Render for Bar {
             },
         };
 
-        div()
-            .id("now-playing")
-            .relative()
-            .flex_none()
-            .h(px(60.))
-            .px_4()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(canvas(move |bounds, _, _| bar_bounds.set(bounds), |_, _, _, _| {}).absolute().inset_0())
-            .child(h_flex().size_full().items_center().gap_6().child(left).child(center).child(right))
-            .when(!np.live && np.duration_ms > 0, |d| d.child(self.seek_line(&np, position, tint, window, cx)))
-            .children(floating)
+        let mut container = v_flex().flex_none();
+        if self.frame_uid != Some(np.uid) {
+            self.frame_uid = Some(np.uid);
+            if let Some(old) = self.frame.take() {
+                let _ = window.drop_image(old);
+            }
+            self.preview = None;
+            self.preview_task = None;
+            self.preview_time = None;
+        }
+        if integrated && !is_track {
+            window.request_animation_frame();
+            if let Some((w, h, data)) = player::frame(&core(cx))
+                && let Some(buffer) = image::RgbaImage::from_raw(w, h, data)
+            {
+                let next = std::sync::Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)]));
+                if let Some(old) = self.frame.replace(next) {
+                    let _ = window.drop_image(old);
+                }
+            }
+            if let Some(frame) = self.frame.clone() {
+                let height = if self.mini { px(162.) } else { window.viewport_size().height * 0.62 };
+                container = container.child(
+                    div()
+                        .relative()
+                        .h(height)
+                        .w_full()
+                        .bg(black())
+                        .when(self.mini, |d| d.absolute().bottom(px(66.)).right(px(10.)).w(px(288.)))
+                        .child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                        .child(
+                            Button::new("mini-player")
+                                .absolute()
+                                .top_2()
+                                .right_2()
+                                .label(if self.mini { "Expand" } else { "Mini player" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mini = !this.mini;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+        container
+            .child(
+                div()
+                    .id("now-playing")
+                    .relative()
+                    .flex_none()
+                    .h(px(60.))
+                    .px_4()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(canvas(move |bounds, _, _| bar_bounds.set(bounds), |_, _, _, _| {}).absolute().inset_0())
+                    .child(h_flex().size_full().items_center().gap_6().child(left).child(center).child(right))
+                    .when(!np.live && np.duration_ms > 0, |d| d.child(self.seek_line(&np, position, tint, window, cx)))
+                    .children(floating),
+            )
             .into_any_element()
     }
 }

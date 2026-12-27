@@ -46,10 +46,63 @@ pub struct Download {
     pub validator: Option<String>,
     #[serde(default)]
     pub source_key: Option<String>,
+    #[serde(default)]
+    pub bundle: Bundle,
     /// Smart-download policy that fetched this file and may remove it again
     /// (see [`crate::smart`]); `None` for downloads someone asked for by hand.
     #[serde(default)]
     pub policy: Option<String>,
+}
+
+/// Old manifests load as a single file. Suffixes are derived locally, never from Plex paths.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Bundle {
+    pub version: Option<i64>,
+    pub key: Option<String>,
+    pub parts: usize,
+    pub subtitles: Vec<usize>,
+    pub height: Option<u32>,
+}
+
+pub fn bytes(media: &patina_plex::Media) -> i64 {
+    media.parts.iter().try_fold(0i64, |n, p| n.checked_add(p.size.filter(|v| *v > 0)?)).unwrap_or(0)
+}
+
+fn sibling(path: &Path, index: usize, sub: bool) -> PathBuf {
+    let suffix = if sub { "sub" } else { "media" };
+    PathBuf::from(format!("{}.patina-{suffix}-{index}", path.display()))
+}
+
+impl Download {
+    pub fn playback_path(&self) -> Result<String> {
+        let path = self.file.as_deref().context("Downloaded file is missing")?;
+        let mut paths = vec![path.to_string()];
+        for i in 1..self.bundle.parts {
+            paths.push(sibling(Path::new(path), i, false).display().to_string());
+        }
+        Ok(crate::player::join_parts(&paths))
+    }
+    pub fn subtitle_path(&self) -> Option<String> {
+        let file = Path::new(self.file.as_deref()?);
+        let paths: Vec<_> = self.bundle.subtitles.iter().map(|&i| sibling(file, i, true).display().to_string()).collect();
+        if paths.is_empty() {
+            return None;
+        }
+        if self.bundle.parts <= 1 {
+            return Some(paths[0].clone());
+        }
+        let mut segments = Vec::new();
+        for (i, part) in self.item.media.first()?.parts.iter().enumerate() {
+            let duration = part.duration? as f64 / 1000.;
+            let path = sibling(file, i, true).display().to_string();
+            if self.bundle.subtitles.contains(&i) {
+                segments.push(format!("%{}%{},0,{duration}", path.len(), path));
+            } else {
+                segments.push(format!("!gap,length={duration}"));
+            }
+        }
+        Some(format!("edl://{}", segments.join(";")))
+    }
 }
 
 /// This module's share of [`AppState`].
@@ -169,17 +222,35 @@ pub fn id_for(server_id: &str, account: &str, rating_key: &str) -> String {
 }
 
 pub async fn enqueue(app: &AppState, rating_key: &str) -> Result<usize> {
+    enqueue_version(app, rating_key, None, None).await
+}
+
+pub async fn enqueue_version(app: &AppState, rating_key: &str, version: Option<usize>, height: Option<u32>) -> Result<usize> {
     let session = app.session().ok_or_else(|| anyhow!("Not connected."))?;
     let server = &session.server;
     let item = server.metadata(rating_key, MetadataOptions::default()).await?.ok_or_else(|| anyhow!("Item not found."))?;
     let items = if item.is_playable() { vec![item] } else { server.all_leaves(rating_key).await?.metadata };
-    add(app, &session, items, None)
+    ensure!(version.is_none_or(|v| items.len() == 1 && v < items[0].media.len()), "No such version");
+    ensure!(height.is_none_or(|h| matches!(h, 360 | 480 | 720 | 1080)), "Choose 360, 480, 720 or 1080");
+    plan(app, &session, items, None, version, height)
 }
 
 /// Queue the playable items for the session's server and account; those
 /// already downloaded are skipped. `policy` marks them as managed by a smart
 /// download policy.
 pub(crate) fn add(app: &AppState, session: &Session, items: Vec<Metadata>, policy: Option<&str>) -> Result<usize> {
+    plan(app, session, items, policy, None, None)
+}
+
+fn plan(
+    app: &AppState,
+    session: &Session,
+    items: Vec<Metadata>,
+    policy: Option<&str>,
+    version: Option<usize>,
+    height: Option<u32>,
+) -> Result<usize> {
+    let scope = crate::prefs::Scope::of(session);
     let account = crate::offline::account(session);
     let added = update(|list| {
         let mut added = 0;
@@ -188,11 +259,14 @@ pub(crate) fn add(app: &AppState, session: &Session, items: Vec<Metadata>, polic
             if list.iter().any(|d| d.id == id) {
                 continue;
             }
+            let index = crate::prefs::media_index(Some(&scope), &item, version);
+            let media = &item.media[index];
+            let bundle = Bundle { version: media.id, key: media.parts.first().and_then(|p| p.key.clone()), height, ..Default::default() };
             list.push(Download {
                 id,
                 server_id: session.server_id.clone(),
                 server_name: session.server_name.clone(),
-                size: item.media.first().and_then(|m| m.parts.first()).and_then(|p| p.size).unwrap_or(0),
+                size: bytes(media),
                 item,
                 file: None,
                 poster: None,
@@ -203,6 +277,7 @@ pub(crate) fn add(app: &AppState, session: &Session, items: Vec<Metadata>, polic
                 account: account.clone(),
                 validator: None,
                 source_key: None,
+                bundle,
                 policy: policy.map(str::to_string),
             });
             added += 1;
@@ -265,6 +340,18 @@ pub fn remove(app: &AppState, id: &str) {
     emit(app);
 }
 fn cleanup(d: &Download) {
+    if let Some(path) = d.file.as_deref() {
+        if d.bundle.height.is_some() {
+            let _ = std::fs::remove_file(format!("{path}.conversion.mkv"));
+        }
+        for i in 0..d.bundle.parts {
+            for sub in [false, true] {
+                let p = sibling(Path::new(path), i, sub);
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(p.with_extension(format!("partial-{i}-{sub}")));
+            }
+        }
+    }
     for f in [d.file.as_deref(), d.poster.as_deref()].into_iter().flatten() {
         let _ = std::fs::remove_file(f);
         let _ = std::fs::remove_file(format!("{f}.part"));
@@ -321,6 +408,9 @@ async fn worker(app: &AppState) -> Result<()> {
     })?;
     loop {
         let Some(session) = app.session() else { break };
+        if !allowed(&app.settings().player).await {
+            break;
+        }
         let account = crate::offline::account(&session);
         let next = update(|list| {
             let d = list
@@ -433,18 +523,48 @@ fn response_validator(resp: &reqwest::Response) -> Option<String> {
         .map(str::to_string)
 }
 
+async fn throttle(rate: u32, start: Instant, bytes: u64) {
+    if rate > 0 {
+        let due = Duration::from_secs_f64(bytes as f64 / (1024. * rate as f64));
+        if let Some(delay) = due.checked_sub(start.elapsed()) {
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
 async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     let Some(d) = entry(app, id) else { return Ok(false) };
-    let item = server
+    let mut item = server
         .metadata(d.item.rating_key(), MetadataOptions::default())
         .await?
         .ok_or_else(|| anyhow!("The item no longer exists on the server."))?;
-    let part = item.media.first().and_then(|m| m.parts.first()).ok_or_else(|| anyhow!("No file to download."))?;
+    let index = item
+        .media
+        .iter()
+        .position(|m| {
+            if let Some(v) = d.bundle.version {
+                return m.id == Some(v);
+            }
+            d.bundle.key.as_ref().or(d.source_key.as_ref()).is_none_or(|key| m.parts.first().and_then(|p| p.key.as_ref()) == Some(key))
+        })
+        .context("Selected version no longer exists. Remove and queue the download again.")?;
+    item.media = vec![item.media.remove(index)];
+    let rules = crate::prefs::for_item(app, &item);
+    for p in &mut item.media[0].parts {
+        let choice = crate::prefs::choose_streams(&rules, p);
+        crate::prefs::apply_choice(p, &choice);
+    }
+    let media = &item.media[0];
+    ensure!(!crate::platform::embedded() || media.parts.len() == 1, "Split downloads require desktop mpv");
+    ensure!(d.bundle.height.is_none() || media.parts.len() == 1, "Offline conversion requires a single file");
+    let part = media.parts.first().context("No file to download.")?;
     let key = part.key.as_deref().ok_or_else(|| anyhow!("No file to download."))?;
     let ext = part.container.as_deref().filter(|ext| ext.len() <= 12 && ext.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("mkv");
     // Account/server ids separate files with identical titles and versions.
     let scope = crate::offline::digest(&format!("{}:{}", d.server_id, d.account));
     let dir = app.settings().player.downloads_dir().join(format!("{} - {}", clean(&d.server_name), &scope[..8]));
+    let ext = if d.bundle.height.is_some() { "mkv" } else { ext };
+    ensure!(server.url(key)?.origin() == server.base_url().origin(), "Unexpected download host");
     let path = d.file.as_ref().map(PathBuf::from).unwrap_or_else(|| target(&dir, &item, ext));
     let parent = path.parent().ok_or_else(|| anyhow!("No download directory"))?;
     tokio::fs::create_dir_all(parent).await?;
@@ -469,8 +589,23 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
         response_offset(resp.status().as_u16(), resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()), requested)?;
     let total = range_total.or_else(|| resp.content_length().map(|n| offset + n)).or(part.size.and_then(|n| u64::try_from(n).ok()));
     let validator = response_validator(&resp);
+    let estimate = media.parts.iter().skip(1).try_fold(total.unwrap_or(0), |n, p| n.checked_add(u64::try_from(p.size?).ok()?)).unwrap_or(0);
+    let available = if d.policy.is_some() {
+        crate::smart::overview(app).budget.map(|limit| {
+            let others: u64 = list(app).iter().filter(|other| other.id != id).map(|other| other.size.max(0) as u64).sum();
+            limit.saturating_sub(others)
+        })
+    } else {
+        None
+    };
+    if let Some(limit) = available {
+        ensure!(total.is_some() && estimate > 0 && estimate <= limit, "Smart download exceeds the budget or its size is unknown");
+    }
     if let Some(total) = total {
-        ensure!(fs2::available_space(parent)? >= total.saturating_sub(offset), "Not enough free disk space for this download.");
+        ensure!(
+            fs2::available_space(parent)? >= estimate.max(total).saturating_sub(offset),
+            "Not enough free disk space for this download."
+        );
     }
     let thumb = item.thumb.as_ref().or(item.parent_thumb.as_ref()).or(item.grandparent_thumb.as_ref());
     let mut poster = d.poster.clone();
@@ -490,7 +625,8 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
             d.item = item.clone();
             d.file = Some(path.display().to_string());
             d.poster = poster;
-            d.size = total.unwrap_or(0) as i64;
+            d.size = estimate as i64;
+            d.bundle.parts = media.parts.len();
             d.received = offset as i64;
             d.validator = validator;
             d.source_key = Some(key.to_string());
@@ -502,6 +638,8 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).append(offset > 0).open(&partial).await?;
     let mut stream = resp.bytes_stream();
     let mut received = offset;
+    let rate = app.settings().player.download_kib_s;
+    let started = Instant::now();
     let mut last = Instant::now();
     let mut last_saved = Instant::now();
     let mut last_chunk = Instant::now();
@@ -512,6 +650,15 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
         let check_control = last_control.elapsed() >= Duration::from_secs(1);
         if check_control {
             last_control = Instant::now();
+            if !allowed(&app.settings().player).await {
+                file.flush().await?;
+                update(|list| {
+                    if let Some(d) = list.iter_mut().find(|d| d.id == id && d.state == State::Downloading) {
+                        d.state = State::Queued;
+                    }
+                })?;
+                return Ok(false);
+            }
         }
         if check_control && !is_active(app, id) {
             file.flush().await?;
@@ -528,6 +675,10 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.context("downloading")?;
+        if let Some(limit) = available {
+            ensure!(received + chunk.len() as u64 <= limit, "Storage budget reached");
+        }
+        throttle(rate, started, received - offset + chunk.len() as u64).await;
         last_chunk = Instant::now();
         file.write_all(&chunk).await.context("writing the file")?;
         received += chunk.len() as u64;
@@ -549,16 +700,98 @@ async fn fetch(app: &AppState, server: &PlexServer, id: &str) -> Result<bool> {
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
+    let mut subtitles = Vec::new();
+    let mut last_check = Instant::now() - Duration::from_secs(2);
+    for (i, segment) in media.parts.iter().enumerate() {
+        let mut sources = Vec::new();
+        if i > 0 {
+            sources.push((false, segment.key.as_deref().context("Missing segment")?));
+        }
+        if let Some(key) = segment.subtitle_streams().find(|s| s.selected && s.is_external()).and_then(|s| s.key.as_deref()) {
+            sources.push((true, key));
+        }
+        for (sub, source) in sources {
+            ensure!(server.url(source)?.origin() == server.base_url().origin(), "Unexpected download host");
+            let target = sibling(&path, i, sub);
+            let tmp = target.with_extension(format!("partial-{i}-{sub}"));
+            let response = server.download_range(source, 0, None).await?;
+            let size = response.content_length();
+            let mut stream = response.bytes_stream();
+            let mut extra = tokio::fs::File::create(&tmp).await?;
+            let before = received;
+            let start = Instant::now();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if last_check.elapsed() >= Duration::from_secs(1) {
+                    last_check = Instant::now();
+                    if !is_active(app, id) {
+                        return Ok(false);
+                    }
+                    ensure!(allowed(&app.settings().player).await, "Network or schedule changed. Resume during the configured window.");
+                }
+                received += chunk.len() as u64;
+                ensure!(available.is_none_or(|limit| received <= limit), "Storage budget reached");
+                throttle(rate, start, received - before).await;
+                extra.write_all(&chunk).await?;
+                set_progress(app, id, Some(received as i64));
+            }
+            ensure!(size.is_none_or(|n| received - before == n), "Incomplete segment");
+            extra.sync_all().await?;
+            drop(extra);
+            tokio::fs::rename(tmp, target).await?;
+            if sub {
+                subtitles.push(i);
+            }
+        }
+    }
+    let converted = partial.with_extension("conversion.mkv");
+    let output = if let Some(height) = d.bundle.height {
+        let status = tokio::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-y", "-protocol_whitelist", "file", "-i"])
+            .arg(&partial)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-map",
+                "0:s?",
+                "-vf",
+                &format!("scale=-2:min(ih\\,{height})"),
+                "-c:v",
+                "libx264",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-c:s",
+                "copy",
+            ])
+            .arg(&converted)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .context("Install ffmpeg for offline conversion")?;
+        ensure!(status.success(), "Offline conversion failed");
+        received = received - total.unwrap_or(tokio::fs::metadata(&partial).await?.len()) + tokio::fs::metadata(&converted).await?.len();
+        &converted
+    } else {
+        &partial
+    };
     let _lock = storage::lock(&manifest())?;
     if !is_active(app, id) {
         return Ok(false);
     }
     // A plain rename while the manifest lock is held: no await with the lock taken.
-    std::fs::rename(&partial, &path)?;
+    std::fs::rename(output, &path)?;
+    if d.bundle.height.is_some() {
+        let _ = std::fs::remove_file(&partial);
+    }
     let mut list: Vec<Download> = storage::read_json(&manifest())?;
     if let Some(d) = list.iter_mut().find(|d| d.id == id) {
         d.received = received as i64;
         d.size = received as i64;
+        d.bundle.subtitles = subtitles;
         d.state = State::Done;
     }
     storage::write(&manifest(), &serde_json::to_vec_pretty(&list)?)?;
@@ -619,4 +852,59 @@ mod relocate_tests {
         assert_eq!(relocate("/var/mobile/Containers/Data/Application/NEW/Documents/Downloads/x.mkv", dir), None);
         assert_eq!(relocate("/elsewhere/x.mkv", dir), None);
     }
+}
+
+fn in_window(hour: u8, [start, end]: [u8; 2]) -> bool {
+    if start > end { hour >= start || hour < end } else { (start..end).contains(&hour) }
+}
+
+async fn wifi() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let routes = tokio::fs::read_to_string("/proc/net/route").await.unwrap_or_default();
+        routes
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let dev = fields.next()?;
+                (fields.next()? == "00000000").then_some((fields.nth(4)?.parse::<u32>().ok()?, dev))
+            })
+            .min()
+            .is_some_and(|(_, dev)| Path::new("/sys/class/net").join(dev).join("wireless").exists())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(route) = tokio::process::Command::new("/sbin/route").args(["get", "default"]).output().await else { return false };
+        let Ok(ports) = tokio::process::Command::new("/usr/sbin/networksetup").arg("-listallhardwareports").output().await else {
+            return false;
+        };
+        String::from_utf8_lossy(&ports.stdout)
+            .split("\n\n")
+            .filter(|port| port.contains("Wi-Fi"))
+            .filter_map(|port| port.lines().find_map(|line| line.strip_prefix("Device: ")))
+            .any(|dev| String::from_utf8_lossy(&route.stdout).lines().any(|line| line.trim() == format!("interface: {dev}")))
+    }
+    #[cfg(windows)]
+    {
+        tokio::process::Command::new("powershell.exe").args(["-NoProfile","-Command",
+            "(Get-NetAdapter -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex).NdisPhysicalMedium -eq 9"])
+            .output().await.is_ok_and(|o|String::from_utf8_lossy(&o.stdout).trim()=="True")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    false
+}
+
+pub async fn allowed(settings: &config::PlayerSettings) -> bool {
+    let hour = ((crate::offline::now() / 3600) % 24) as u8;
+    settings.download_hours_utc.is_none_or(|window| in_window(hour, window)) && (!settings.wifi_only || wifi().await)
+}
+
+#[test]
+fn midnight_schedule_and_legacy_manifests() {
+    assert!(in_window(0, [22, 6]) && !in_window(6, [22, 6]) && in_window(22, [22, 6]));
+    let d: Download = serde_json::from_value(serde_json::json!({"id":"old","serverId":"s","serverName":"S",
+        "item":{},"file":"one.mkv","size":10,"received":10,"state":"done","addedAt":1}))
+    .unwrap();
+    assert_eq!(d.playback_path().unwrap(), "one.mkv");
+    assert!(d.account.is_empty());
 }

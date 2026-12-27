@@ -129,7 +129,15 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
         },
 
         // Browsing
-        "home_hubs" => to(app.server()?.home_hubs(20).await?),
+        "home_hubs" => to(ops::unified::home(
+            app,
+            patina_core::config::HomeLayout {
+                unified: a.or("unified", false)?,
+                discovery: a.or("discovery", false)?,
+                ..Default::default()
+            },
+        )
+        .await?),
         "section_hubs" => to(app.server()?.section_hubs(&a.s("id")?, 18).await?),
         "section_sorts" => to(app.server()?.section_sorts(&a.s("id")?).await?),
         "section_filter_values" => {
@@ -542,7 +550,7 @@ pub async fn dispatch(app: &AppState, method: &str, a: Args, progress: &Progress
 
         // Downloads
         "downloads" => to(downloads::list(app)),
-        "download" => to(downloads::enqueue(app, &a.s("ratingKey")?).await?),
+        "download" => to(downloads::enqueue_version(app, &a.s("ratingKey")?, a.opt("mediaIndex")?, None).await?),
         "remove_download" => {
             downloads::remove(app, &a.s("id")?);
             NONE

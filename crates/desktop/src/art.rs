@@ -69,7 +69,7 @@ async fn fetch(app: &AppState, key: &ArtKey) -> Option<Vec<u8>> {
     found.map(|(bytes, _)| bytes)
 }
 
-fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let image = image::load_from_memory(bytes).ok()?;
     let mut buffer = image.into_rgba8();
     // GPUI wants BGRA.

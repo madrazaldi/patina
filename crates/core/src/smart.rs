@@ -190,7 +190,7 @@ pub fn evaluate(fetched: &[Fetched], held: &[Held], known: &HashSet<String>, out
                 continue;
             }
             let size = c.size.max(0) as u64;
-            if budget.is_some_and(|b| used + size > b) {
+            if budget.is_some_and(|b| size == 0 || used.saturating_add(size) > b) {
                 // Later items must not jump the queue.
                 plan.over_budget += window.iter().skip_while(|w| w.id != c.id).filter(|w| !present.contains(w.id.as_str())).count();
                 break;
@@ -227,7 +227,7 @@ fn candidates(items: &[Metadata], scope: &crate::prefs::Scope, offline_watched: 
             Candidate {
                 rating_key: m.rating_key().to_string(),
                 watched: m.is_watched() || offline_watched.contains(&id),
-                size: m.media.first().and_then(|m| m.parts.first()).and_then(|p| p.size).unwrap_or(0),
+                size: downloads::bytes(&m.media[crate::prefs::media_index(Some(scope), m, None)]),
                 id,
             }
         })
@@ -629,6 +629,16 @@ mod tests {
     }
 
     #[test]
+    fn unknown_size_is_deferred_under_budget() {
+        let p = policy("a", 2, true);
+        let fetched = [Fetched { policy: &p, candidates: episodes("e", 0, 2, 0) }];
+        let plan = evaluate(&fetched, &[], &known(&["a"]), 0, Some(500));
+        assert!(plan.add.is_empty());
+        assert_eq!(plan.over_budget, 2);
+        assert_eq!(evaluate(&fetched, &[], &known(&["a"]), 0, None).add.len(), 2);
+    }
+
+    #[test]
     fn the_budget_limits_what_is_added() {
         let p = policy("a", 4, true);
         let fetched = [Fetched { policy: &p, candidates: episodes("e", 0, 6, 100) }];
@@ -704,6 +714,7 @@ mod tests {
             account: account.into(),
             validator: None,
             source_key: None,
+            bundle: Default::default(),
             policy: Some("a".into()),
         };
         let all = [mk("home", "alice", 10), mk("home", "bob", 20), mk("away", "alice", 40)];

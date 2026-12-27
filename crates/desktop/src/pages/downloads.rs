@@ -135,6 +135,7 @@ fn budget_text(budget: Option<u64>) -> String {
 pub struct Downloads {
     offline: bool,
     smart: Option<Overview>,
+    pending: Vec<patina_core::offline::Progress>,
     /// The downloads event the smart overview was loaded for: it reloads on each one, as policy
     /// and budget changes come with them.
     seen: u64,
@@ -154,7 +155,17 @@ impl Downloads {
             }
             cx.notify();
         })];
-        let mut this = Self { offline, smart: None, seen: 0, busy: false, keep: HashMap::new(), budget: None, window: window.window_handle(), _subs: subs };
+        let mut this = Self {
+            offline,
+            pending: Vec::new(),
+            smart: None,
+            seen: 0,
+            busy: false,
+            keep: HashMap::new(),
+            budget: None,
+            window: window.window_handle(),
+            _subs: subs,
+        };
         this.load_smart(cx);
         this
     }
@@ -163,12 +174,16 @@ impl Downloads {
         self.seen = store(cx).read(cx).downloads_tick;
         let (app, handle) = (core(cx), self.window);
         cx.spawn(async move |this, cx| {
-            let overview = blocking(move || smart::overview(&app)).await;
+            let (overview, pending) = blocking(move || {
+                (smart::overview(&app), app.session().and_then(|s| patina_core::offline::pending(&s).ok()).unwrap_or_default())
+            })
+            .await;
             handle
                 .update(cx, |_, window, cx| {
                     this.update(cx, |d, cx| {
                         d.sync_inputs(&overview, window, cx);
                         d.smart = Some(overview);
+                        d.pending = pending;
                         cx.notify();
                     })
                     .ok();
@@ -584,6 +599,30 @@ impl Render for Downloads {
             Some(Button::new("open-folder").outline().icon(IconName::FolderOpen).label("Open folder").on_click(|_, _, cx| Self::open_folder(cx)).into_any_element()),
             cx,
         ));
+        if !self.offline {
+            let n = self.pending.len();
+            page = page.child(h_flex().gap_3().mt_3().child(format!("{n} pending watch updates")).child(
+                Button::new("sync-progress").outline().small().label("Sync now").on_click(cx.listener(|_, _, _, cx| {
+                    let app = core(cx);
+                    cx.spawn(async move |this, cx| {
+                        let result = bg(async move { patina_core::offline::sync(&app).await }).await;
+                        let _ = this.update(cx, |d, cx| {
+                            if let Err(e) = result {
+                                store::error(cx, message(&e));
+                            }
+                            d.load_smart(cx);
+                        });
+                    })
+                    .detach();
+                })),
+            ));
+            for p in &self.pending {
+                let title =
+                    list.iter().find(|d| d.id == p.id).map(|d| d.item.full_title()).unwrap_or_else(|| format!("Item {}", p.rating_key));
+                let status = if p.watched { "Watched".to_string() } else { format::clock(p.position) };
+                page = page.child(div().text_sm().child(format!("{title} · {status}")));
+            }
+        }
         if let Some(overview) = self.smart.clone() {
             page = page.child(self.smart_card(&overview, window, cx));
         }
@@ -659,6 +698,7 @@ mod tests {
             account: "a".into(),
             validator: None,
             source_key: None,
+            bundle: Default::default(),
             policy: None,
         }
     }

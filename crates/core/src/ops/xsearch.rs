@@ -146,6 +146,7 @@ impl Results {
 
     /// Fold in what one server found.
     pub fn add(&mut self, target: &Target, items: Vec<Metadata>) {
+        let mut index: std::collections::HashMap<String, usize> = self.groups.iter().enumerate().map(|(i, g)| (g.key.clone(), i)).collect();
         let count = items.len();
         for mut item in items {
             item.set_server_id((!target.current).then_some(target.id.as_str()));
@@ -157,7 +158,7 @@ impl Results {
                 versions: item.media.iter().map(version).collect(),
                 item,
             };
-            insert(&mut self.groups, copy);
+            insert(&mut self.groups, &mut index, copy);
         }
         self.finish(target, ServerState::Done, count, None);
     }
@@ -179,9 +180,10 @@ impl Results {
 
 /// Put a copy into the group of its title, starting a new group when it is the first.
 /// The current server's copy is listed first, then the others by server name.
-fn insert(groups: &mut Vec<Group>, copy: ServerCopy) {
+fn insert(groups: &mut Vec<Group>, index: &mut std::collections::HashMap<String, usize>, copy: ServerCopy) {
     let key = group_key(&copy.item);
-    let Some(group) = groups.iter_mut().find(|g| g.key == key) else {
+    let Some(group) = index.get(&key).and_then(|i| groups.get_mut(*i)) else {
+        index.insert(key.clone(), groups.len());
         groups.push(Group {
             key,
             title: display_title(&copy.item),
@@ -250,7 +252,7 @@ pub fn version(media: &Media) -> Version {
     let container = media.container.clone().or_else(|| part.and_then(|p| p.container.clone())).map(|c| c.to_uppercase());
     let video_codec = media.video_codec.as_ref().map(|c| c.to_uppercase());
     let hdr = part.and_then(|p| p.video_stream()).and_then(|s| s.hdr_label()).map(str::to_string);
-    let size = part.and_then(|p| p.size);
+    let size = Some(crate::downloads::bytes(media)).filter(|n| *n > 0);
     let mut bits = Vec::new();
     if let Some(edition) = media.edition_title.as_deref().or(media.title.as_deref()) {
         bits.push(edition.to_string());

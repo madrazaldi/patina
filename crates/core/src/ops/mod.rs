@@ -10,3 +10,5 @@ pub mod server;
 pub mod setup;
 pub mod xsearch;
 pub mod views;
+pub mod unified;
+pub mod insights;

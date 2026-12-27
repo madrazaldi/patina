@@ -14,7 +14,7 @@ use crate::{
     storage,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     pub id: String,
     pub account: String,
@@ -78,6 +78,48 @@ pub fn record(download: &Download, position: i64, duration: i64, completed: bool
     })
 }
 
+/// Save before the network write. A later playback supersedes this revision.
+pub fn stage(scope: &crate::recovery::Scope, u: &TimelineUpdate, watched: bool) -> Result<Progress> {
+    let p = Progress {
+        id: crate::downloads::id_for(&scope.server, &scope.account, &u.rating_key),
+        account: scope.account.clone(),
+        server: scope.server.clone(),
+        rating_key: u.rating_key.clone(),
+        position: if watched { 0 } else { u.time_ms },
+        duration: u.duration_ms,
+        watched,
+        updated: now(),
+        revision: uuid::Uuid::new_v4().to_string(),
+        pending: true,
+    };
+    storage::update_json::<Vec<Progress>, _>(&path(), |list| {
+        list.retain(|old| old.id != p.id);
+        list.push(p.clone());
+    })?;
+    Ok(p)
+}
+
+pub fn pending(session: &Session) -> Result<Vec<Progress>> {
+    let account = account(session);
+    let list: Vec<Progress> = storage::read_json(&path())?;
+    Ok(list.into_iter().filter(|p| belongs(p, &session.server_id, &account)).collect())
+}
+
+pub(crate) async fn deliver(server: &patina_plex::PlexServer, u: &TimelineUpdate, p: &Progress) -> Result<()> {
+    let Some(_lease) = storage::try_lock(&config::config_dir().join("offline-sync"))? else {
+        anyhow::bail!("Watch synchronization busy");
+    };
+    let list: Vec<Progress> = storage::read_json(&path())?;
+    if !list.iter().any(|r| r.pending && r.revision == p.revision) {
+        return Ok(());
+    }
+    server.timeline(u).await?;
+    if p.watched {
+        server.scrobble(&p.rating_key).await?;
+    }
+    storage::update_json::<Vec<Progress>, _>(&path(), |list| acknowledge(list, p))
+}
+
 fn belongs(p: &Progress, server: &str, account: &str) -> bool {
     p.pending && p.server == server && p.account == account
 }
@@ -122,7 +164,7 @@ pub async fn sync(app: &AppState) -> Result<()> {
         let server_is_newer = item.last_viewed_at.unwrap_or(0) > p.updated;
         let server_position = item.view_offset.unwrap_or(0);
         let server_watched = item.is_watched();
-        if !server_is_newer {
+        if !server_is_newer && !(p.watched && server_watched && item.last_viewed_at == Some(p.updated)) {
             let result = if p.watched {
                 session.server.scrobble(&p.rating_key).await
             } else {

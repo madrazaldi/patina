@@ -33,16 +33,31 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
     controls::apply_saved(&app, &mpv).await;
     let mut tracker = Tracker::new(ConnectionInfo::offline());
     for download in &files {
-        let path = download.file.as_deref().ok_or_else(|| anyhow!("Downloaded file is missing"))?;
+        let path = download.playback_path()?;
         let mut opts = vec![
             ("force-media-title", download.item.full_title()),
             ("start", format!("{:.3}", crate::offline::position(download) as f64 / 1000.0)),
         ];
         if crate::platform::embedded() {
             let audio_only = queue_kind(&download.item) == "audio";
-            opts.push((ENGINE_HINT, engine_hint(None, &download.item, 0, audio_only, false, false)));
+            let mut hint: Value = serde_json::from_str(&engine_hint(None, &download.item, 0, audio_only, false, false))?;
+            if let Some(path) = download.subtitle_path()
+                && let Ok(url) = url::Url::from_file_path(path)
+            {
+                let sub = download
+                    .item
+                    .media
+                    .first()
+                    .and_then(|m| m.parts.first())
+                    .and_then(|p| p.subtitle_streams().find(|s| s.selected && s.is_external()));
+                hint["externalSubtitles"] = json!([{"url":url.as_str(),"format":sub.and_then(|s|s.codec.as_deref()),"language":sub.and_then(|s|s.language_code.as_deref())}]);
+            }
+            opts.push((ENGINE_HINT, hint.to_string()));
         }
-        mpv.loadfile(path, "append", &opts).await?;
+        if let Some(sub) = download.subtitle_path() {
+            opts.push(("sub-file", sub));
+        }
+        mpv.loadfile(&path, "append", &opts).await?;
     }
     mpv.set_property("playlist-pos", 0).await?;
 
