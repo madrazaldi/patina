@@ -206,9 +206,8 @@ struct LibraryScreen: View {
                             Menu("Show on Home", systemImage: "house") {
                                 ForEach(model.savedViews) { v in
                                     Button(v.name) {
-                                        store.run(CoreScreen.Action(id: "home-row:\(v.id)", label: v.name, selected: false)) {
-                                            store.refresh()
-                                        }
+                                        store.run(
+                                            CoreScreen.Action(id: "home-row:\(v.id)", label: v.name), changed: { store.refresh() })
                                     }
                                 }
                             }

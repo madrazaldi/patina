@@ -75,7 +75,7 @@ struct ItemMenu: View {
         if !more.isEmpty {
             Section {
                 ForEach(more) { a in
-                    Button(a.label, systemImage: Self.icon(a.id)) { store.run(a) { store.refresh() } }
+                    Button(a.label, systemImage: Self.icon(a.id)) { store.run(a, changed: { store.refresh() }) }
                 }
             }
         }
