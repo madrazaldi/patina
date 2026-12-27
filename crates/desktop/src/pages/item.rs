@@ -495,7 +495,7 @@ impl Item {
         let left = format::remaining(item);
         let watched = item.is_watched();
         let media_index = self.media_index;
-        let icon = |id: &'static str, icon: IconName, tip: &str| Button::new(id).outline().large().icon(icon).tooltip(tip.to_string());
+        let icon = |id: &'static str, icon: IconName, tip: &str| Button::new(id).outline().large().icon(icon).named(tip.to_string());
         let mut row = h_flex().mt_6().flex_wrap().items_center().gap_2();
         if format::can_play(item) {
             let it = item.clone();

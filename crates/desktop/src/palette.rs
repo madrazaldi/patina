@@ -113,6 +113,9 @@ impl Palette {
         if s.owned() {
             cmd("server".into(), "Server".into(), "Go to", "administration libraries maintenance", Some(IconName::Server), go(Route::Server));
         }
+        for (id, title, about) in patina_core::screens::MENU {
+            cmd(format!("screen:{id}"), title.to_string(), "Discover", about, Some(IconName::Sparkles), go(Route::Screen(id.to_string())));
+        }
         cmd("settings".into(), "Settings".into(), "Go to", "preferences player mpv appearance accent", Some(IconName::Settings), go(Route::Settings));
         if n.can_back() {
             cmd("back".into(), "Go back".into(), "Go to", "previous page history", Some(IconName::ArrowLeft), Rc::new(|_, cx| nav::back(cx)));

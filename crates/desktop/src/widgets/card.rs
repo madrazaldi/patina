@@ -25,6 +25,7 @@ pub struct Card {
     item: Metadata,
     shape: Option<Shape>,
     use_art: bool,
+    note: String,
     width: Option<f32>,
     selecting: bool,
     selected: bool,
@@ -33,7 +34,7 @@ pub struct Card {
 
 impl Card {
     pub fn new(id: impl Into<ElementId>, item: Metadata) -> Self {
-        Self { id: id.into(), item, shape: None, use_art: false, width: None, selecting: false, selected: false, on_toggle: None }
+        Self { id: id.into(), item, shape: None, use_art: false, note: String::new(), width: None, selecting: false, selected: false, on_toggle: None }
     }
 
     /// Force a shape, so a row of mixed items lines up.
@@ -45,6 +46,12 @@ impl Card {
     /// Continue-watching style: backdrop art, show name as the title.
     pub fn use_art(mut self, on: bool) -> Self {
         self.use_art = on;
+        self
+    }
+
+    /// Why it is here, or which servers have it, instead of the usual second line.
+    pub fn note(mut self, note: String) -> Self {
+        self.note = note;
         self
     }
 
@@ -83,6 +90,11 @@ impl RenderOnce for Card {
             (item.grandparent_title.clone().unwrap_or_default(), format!("{} · {}", item.episode_code(), item.title()))
         } else {
             (item.title().to_string(), format::subtitle(&item))
+        };
+        let (line1, line2) = match (self.note.is_empty(), &item.grandparent_title) {
+            (true, _) => (line1, line2),
+            (false, Some(show)) if kind == "episode" => (show.clone(), format!("{} · {}", item.episode_code(), self.note)),
+            (false, _) => (line1, self.note),
         };
         let unwatched = if kind == "show" || kind == "season" { item.unwatched_leaves().unwrap_or(0) } else { 0 };
         let watched = format::has_watch_state(&item) && unwatched == 0 && item.is_watched();
@@ -205,7 +217,7 @@ impl RenderOnce for Card {
                                         .primary()
                                         .icon(IconName::Play)
                                         .rounded_full()
-                                        .tooltip("Play")
+                                        .named("Play")
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
                                             actions::play(&play_item, cx);
@@ -220,7 +232,7 @@ impl RenderOnce for Card {
                                     .xsmall()
                                     .icon(IconName::Ellipsis)
                                     .bg(theme.background.opacity(0.7))
-                                    .tooltip("More")
+                                    .named("More")
                                     .dropdown_menu(move |menu, window, cx| item_menu(menu, &more_item, window, cx)),
                             ),
                         ),
@@ -229,6 +241,8 @@ impl RenderOnce for Card {
 
         div()
             .id(self.id)
+            .role(Role::Link)
+            .aria_label(format!("{line1}, {line2}"))
             .group(group)
             .min_w_0()
             .cursor_pointer()

@@ -196,6 +196,13 @@ impl Gate {
                                 cx.notify();
                             })))
                         })
+                        .when(patina_core::cache::available(&core(cx)), |d| {
+                            d.child(Button::new("browse-saved").outline().label("Browse the saved library").on_click(|_, _, cx| crate::pages::screen::act("browse-offline".into(), cx)))
+                        })
+                        .child(Button::new("diagnose").outline().label("Find out what is wrong").on_click(cx.listener(|this, _, _, cx| {
+                            this.offline = Some(cx.new(|cx| crate::pages::screen::ScreenPage::new("diagnostics".into(), cx)).into());
+                            cx.notify();
+                        })))
                         .child(Button::new("signout").outline().label("Sign out").on_click(|_, _, cx| session::sign_out(&core(cx))))
                         .into_any_element(),
                 );

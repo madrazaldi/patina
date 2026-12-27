@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use std::sync::Arc;
 
 // The bar ------------------------------------------------------------------------
 
@@ -35,6 +36,12 @@ pub(super) struct Bar {
     pub(super) seek_gen: u64,
     pub(super) seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The fraction under the pointer while it rests on the seek line.
+    pub(super) hover: Option<f32>,
+    /// Preview pictures of what is playing (`None` inside while the server has none), by item.
+    pub(super) previews: Option<(u64, Option<Arc<patina_core::bif::Bif>>)>,
+    /// The picture shown last: its number, and it decoded.
+    pub(super) preview: Option<(usize, Arc<Image>)>,
     pub(super) focus: FocusHandle,
     pub(super) queue: Entity<QueuePanel>,
     pub(super) lyrics: Entity<LyricsPanel>,
@@ -52,6 +59,9 @@ impl Bar {
             seek_gen: 0,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            hover: None,
+            previews: None,
+            preview: None,
             focus: cx.focus_handle().tab_stop(true),
             queue: cx.new(|_| QueuePanel::new()),
             lyrics: cx.new(LyricsPanel::new),
@@ -87,6 +97,63 @@ impl Bar {
             return 0.;
         }
         ((x - b.left()) / b.size.width).clamp(0., 1.)
+    }
+
+    /// Fetch the preview pictures once the pointer shows interest in seeking.
+    fn want_previews(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = store(cx).read(cx).now_playing.as_ref().map(|n| n.uid) else { return };
+        if self.previews.as_ref().is_some_and(|(u, _)| *u == uid) {
+            return;
+        }
+        self.previews = Some((uid, None));
+        self.preview = None;
+        let app = core(cx);
+        cx.spawn(async move |this, cx| {
+            let found = bg(async move { patina_core::bif::current(&app).await }).await;
+            this.update(cx, |b, cx| {
+                b.previews = Some((uid, found));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The time under the pointer, with its preview picture when there is one.
+    fn seek_preview(&mut self, np: &NowPlaying, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let f = self.scrub.filter(|_| self.scrubbing).or(self.hover)?;
+        let ms = (f as f64 * np.duration_ms as f64) as i64;
+        if let Some((uid, Some(bif))) = &self.previews
+            && *uid == np.uid
+        {
+            let (n, jpeg) = bif.at(ms);
+            if self.preview.as_ref().is_none_or(|(shown, _)| *shown != n) {
+                self.preview = Some((n, Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg.to_vec()))));
+            }
+        }
+        let chapter = store(cx).read(cx).playback.as_ref().and_then(|p| p.chapters.iter().rev().find(|c| c.time_ms <= ms)).map(|c| c.title.clone()).filter(|t| !t.is_empty());
+        let width = px(if self.preview.is_some() { 200. } else { 64. });
+        let bounds = self.seek_bounds.get();
+        let left = (bounds.size.width * f - width / 2.).clamp(px(4.), (bounds.size.width - width - px(4.)).max(px(4.)));
+        Some(
+            v_flex()
+                .absolute()
+                .left(left)
+                .bottom(px(66.))
+                .w(width)
+                .items_center()
+                .gap_1()
+                .p_1()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .shadow_lg()
+                .children(self.preview.as_ref().map(|(_, image)| img(image.clone()).w_full().h(px(108.)).rounded(px(5.)).object_fit(ObjectFit::Contain)))
+                .when_some(chapter.filter(|_| self.preview.is_some()), |d, t| d.child(div().max_w_full().truncate().text_xs().text_color(cx.theme().muted_foreground).child(t)))
+                .child(div().text_xs().child(format::clock(ms)))
+                .into_any_element(),
+        )
     }
 
     /// Seek to `ms`, holding the target on the line for a moment so it doesn't jump back.
@@ -160,7 +227,21 @@ impl Bar {
             .h(px(9.))
             .cursor_pointer()
             .track_focus(&self.focus)
+            .role(Role::Slider)
+            .aria_label("Position")
+            .aria_value(format!("{} of {}", format::clock(position), format::clock(np.duration_ms)))
             .on_key_down(cx.listener(Self::seek_key))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                this.hover = Some(this.fraction(e.position.x));
+                this.want_previews(cx);
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !over {
+                    this.hover = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -211,6 +292,46 @@ impl Bar {
                 .inset_0(),
             )
             .into_any_element()
+    }
+
+    /// An intermission, the countdown to the next episode, or a copy that would play better.
+    fn waiting(&mut self, ps: &PlaybackState, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let card = |head: String, title: String, detail: String, yes: (&'static str, Tune), no: Option<(&'static str, Tune)>, cx: &mut Context<Self>| {
+            surface(cx)
+                .id("waiting")
+                .occlude()
+                .w(px(440.))
+                .p_3()
+                .gap_2()
+                .child(heading(&head, cx))
+                .child(div().text_sm().font_medium().child(title))
+                .when(!detail.is_empty(), |d| d.child(div().text_xs().text_color(muted).child(detail)))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .when_some(no, |d, (label, t)| d.child(Button::new("wait-no").ghost().small().label(label).on_click(move |_, _, cx| tune(t.clone(), cx))))
+                        .child(Button::new("wait-yes").primary().small().label(yes.0).on_click(move |_, _, cx| tune(yes.1.clone(), cx))),
+                )
+                .into_any_element()
+        };
+        if let Some(a) = &ps.advice {
+            return Some(card("Playback keeps stopping".into(), a.title.clone(), a.detail.clone(), ("Switch", Tune::AcceptAdvice), Some(("Keep this one", Tune::DismissAdvice)), cx));
+        }
+        let w = ps.pause.as_ref()?;
+        let left = w.until_ms.map(|t| (t - now_ms()).max(0));
+        if left.is_some() {
+            // The countdown moves on its own.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
+        let when = left.map(|ms| format!("Starts in {}", left_label(ms))).unwrap_or_default();
+        let head = if w.kind == "intermission" { "Intermission" } else { "Up next" };
+        Some(card(head.into(), w.title.clone(), when, ("Continue now", Tune::Continue), None, cx))
     }
 
     pub(super) fn up_next(&self, next: &Metadata, cx: &mut Context<Self>) -> AnyElement {
@@ -300,9 +421,9 @@ impl Render for Bar {
         };
         let item = np.item.clone();
         let muted = theme.muted_foreground;
-        let ghost = |id: &'static str, icon: IconName, tip: &'static str| Button::new(id).ghost().icon(icon).tooltip(tip).text_color(muted);
+        let ghost = |id: &'static str, icon: IconName, tip: &'static str| Button::new(id).ghost().icon(icon).named(tip).text_color(muted);
         let toggle_button = |id: &'static str, icon: IconName, tip: &'static str, p: Panel| {
-            Button::new(id).ghost().icon(icon).tooltip(tip).text_color(if panel == Some(p) { tint } else { muted }).on_click(move |_, _, cx| toggle(p, cx))
+            Button::new(id).ghost().icon(icon).named(tip).text_color(if panel == Some(p) { tint } else { muted }).on_click(move |_, _, cx| toggle(p, cx))
         };
 
         let left = h_flex()
@@ -349,7 +470,7 @@ impl Render for Bar {
                     .mx_1()
                     .rounded(px(999.))
                     .icon(if np.paused { IconName::Play } else { IconName::Pause })
-                    .tooltip(if np.paused { "Play" } else { "Pause" })
+                    .named(if np.paused { "Play" } else { "Pause" })
                     .on_click(|_, _, cx| send(Control::TogglePause, cx)),
             )
             .child(ghost("np-stop", IconName::Square, "Stop").on_click(|_, _, cx| send(Control::Stop, cx)))
@@ -423,12 +544,14 @@ impl Render for Bar {
                         .into_any_element(),
                 )
             }
+            None if playback.as_ref().is_some_and(|p| p.pause.is_some() || p.advice.is_some()) => playback.as_ref().and_then(|p| self.waiting(p, cx)),
             None => match &next {
                 Some(next) if np.ending && !np.stop_after => Some(self.up_next(next, cx)),
                 _ => None,
             },
         };
 
+        let preview = if np.live || np.duration_ms <= 0 || panel.is_some() { None } else { self.seek_preview(&np, cx) };
         div()
             .id("now-playing")
             .relative()
@@ -442,6 +565,7 @@ impl Render for Bar {
             .child(h_flex().size_full().items_center().gap_6().child(left).child(center).child(right))
             .when(!np.live && np.duration_ms > 0, |d| d.child(self.seek_line(&np, position, tint, window, cx)))
             .children(floating)
+            .children(preview)
             .into_any_element()
     }
 }

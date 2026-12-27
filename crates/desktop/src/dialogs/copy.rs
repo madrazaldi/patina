@@ -87,11 +87,11 @@ impl Render for CopyDialog {
                                     Button::new(("start", i))
                                         .outline()
                                         .icon(IconName::RotateCcw)
-                                        .tooltip("Play from start")
+                                        .named("Play from start")
                                         .on_click(cx.listener(move |this, _, window, cx| this.play(&c2, false, window, cx))),
                                 )
                             })
-                            .child(Button::new(("details", i)).outline().icon(IconName::Info).tooltip("Details").on_click(cx.listener(move |this, _, window, cx| this.details(&c3, window, cx)))),
+                            .child(Button::new(("details", i)).outline().icon(IconName::Info).named("Details").on_click(cx.listener(move |this, _, window, cx| this.details(&c3, window, cx)))),
                     )
             })))
             .child(form::foot(cx).child(Button::new("cancel").outline().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))))

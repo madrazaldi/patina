@@ -11,6 +11,7 @@ pub mod pick;
 pub mod playlist;
 pub mod playlists;
 pub mod requests;
+pub mod screen;
 pub mod search;
 pub mod seerr_title;
 pub mod server;
@@ -38,6 +39,7 @@ pub fn build(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
         Route::Activity => cx.new(|cx| activity::Activity::new(window, cx)).into(),
         Route::Server => cx.new(|cx| server::Server::new(window, cx)).into(),
         Route::Settings => cx.new(|cx| settings::Settings::new(window, cx)).into(),
+        Route::Screen(id) => cx.new(|cx| screen::ScreenPage::new(id.clone(), cx)).into(),
         Route::Requests => cx.new(|cx| requests::Requests::new(window, cx)).into(),
         Route::Seerr { media_type, tmdb_id } => cx.new(|cx| seerr_title::SeerrTitle::new(media_type.clone(), *tmdb_id, window, cx)).into(),
     }

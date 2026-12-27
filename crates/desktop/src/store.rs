@@ -60,6 +60,8 @@ pub struct Store {
     /// Server background tasks, live.
     pub activities: Vec<ServerActivity>,
     pub downloads: Vec<Download>,
+    /// Watch progress the servers have not been told yet.
+    pub waiting: Vec<patina_core::offline::Waiting>,
     /// Whether the server has a DVR (Live TV page).
     pub live_tv: bool,
     /// Whether a Seerr instance is set up (Requests page).
@@ -70,6 +72,10 @@ pub struct Store {
     pub sessions_tick: u64,
     /// Bumped on every downloads event (smart-download policies and the budget come with them).
     pub downloads_tick: u64,
+    /// Bumped when an action changed what a screen of the core shows.
+    pub screens_tick: u64,
+    /// A newer release, until it is dismissed.
+    pub update: Option<patina_core::updates::Update>,
     pub settings: Settings,
     pub info: Info,
     /// The top bar's search text.
@@ -117,11 +123,14 @@ pub fn init(mut events: UnboundedReceiver<CoreEvent>, cx: &mut App) {
         saved_queue: None,
         activities: snap.activities,
         downloads: patina_core::downloads::list(&app),
+        waiting: patina_core::offline::queue(&app),
         live_tv: false,
         seerr: false,
         revision: snap.revision,
         sessions_tick: 0,
         downloads_tick: 0,
+        screens_tick: 0,
+        update: None,
         settings: app.settings(),
         info: ops::setup::info(),
         search: SharedString::default(),
@@ -189,7 +198,10 @@ impl Store {
                 self.connected = on;
             }
             CoreEvent::SettingsChanged => {
-                self.settings = core(cx).settings();
+                let motion = std::mem::replace(&mut self.settings, core(cx).settings()).app.reduce_motion;
+                if motion != self.settings.app.reduce_motion {
+                    cx.set_reduce_motion(ops::setup::reduce_motion(&self.settings.app.reduce_motion));
+                }
                 self.refresh_seerr(cx);
             }
             CoreEvent::Stage(stage) => self.stage = stage,
@@ -250,6 +262,10 @@ impl Store {
             CoreEvent::Downloads(list) => {
                 self.downloads = list;
                 self.downloads_tick += 1;
+            }
+            CoreEvent::SyncQueue(list) => {
+                self.waiting = list;
+                self.screens_tick += 1;
             }
             CoreEvent::SessionsChanged => self.sessions_tick += 1,
             CoreEvent::PlaybackState(s) => {
@@ -463,6 +479,15 @@ pub fn act<T: Send + 'static>(cx: &mut App, fut: impl Future<Output = anyhow::Re
                 }
                 Err(e) => s.error(message(&e), cx),
             });
+    })
+    .detach();
+}
+
+/// Like [`act_then`], but a failure is only logged: for things the person did not ask for.
+pub fn quietly<T: Send + 'static>(cx: &mut App, fut: impl Future<Output = anyhow::Result<T>> + Send + 'static, then: impl FnOnce(T, &mut App) + 'static) {
+    cx.spawn(async move |cx| match bg(fut).await {
+        Ok(v) => cx.update(|cx| then(v, cx)),
+        Err(e) => tracing::info!("{e:#}"),
     })
     .detach();
 }

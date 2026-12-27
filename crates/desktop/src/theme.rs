@@ -30,25 +30,37 @@ fn white(alpha: f32) -> Hsla {
     hsla(0., 0., 1., alpha)
 }
 
+// Lightness of the text and what it stands on; the test below holds them to WCAG AA.
+const BACKGROUND: f32 = 0.145;
+const CARD: f32 = 0.185;
+const POPOVER: f32 = 0.205;
+const RAISED: f32 = 0.269;
+const TEXT: f32 = 0.985;
+const MUTED_TEXT: f32 = 0.708;
+const FAINT_TEXT: f32 = 0.62;
+/// Text on the light primary button and on red.
+const INK: f32 = 0.205;
+const RED: &str = "#ff6467";
+
 /// Faint text (`--text-3`).
 pub fn faint() -> Hsla {
-    grey(0.556)
+    grey(FAINT_TEXT)
 }
 
 pub fn init(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
-        let background = grey(0.145);
-        let foreground = grey(0.985);
-        let card = grey(0.185);
-        let popover = grey(0.205);
+        let background = grey(BACKGROUND);
+        let foreground = grey(TEXT);
+        let card = grey(CARD);
+        let popover = grey(POPOVER);
         let primary = grey(0.922);
-        let primary_fg = grey(0.205);
-        let secondary = grey(0.269);
-        let muted_fg = grey(0.708);
+        let primary_fg = grey(INK);
+        let secondary = grey(RAISED);
+        let muted_fg = grey(MUTED_TEXT);
         let border = white(0.10);
         let input = white(0.15);
-        let destructive = hex("#ff6467");
+        let destructive = hex(RED);
 
         t.radius = px(8.);
         t.radius_lg = px(10.);
@@ -59,7 +71,7 @@ pub fn init(cx: &mut App) {
         c.foreground = foreground;
         c.border = border;
         c.input = input;
-        c.ring = grey(0.556);
+        c.ring = grey(FAINT_TEXT);
         c.popover = popover;
         c.popover_foreground = foreground;
         c.primary = primary;
@@ -77,7 +89,7 @@ pub fn init(cx: &mut App) {
         c.danger = destructive;
         c.danger_hover = destructive.opacity(0.9);
         c.danger_active = destructive.opacity(0.8);
-        c.danger_foreground = foreground;
+        c.danger_foreground = primary_fg;
         c.sidebar = grey(0.175);
         c.sidebar_foreground = foreground;
         c.sidebar_accent = secondary;
@@ -133,4 +145,45 @@ pub fn set_tint(tint: Hsla, cx: &mut App) {
         t.colors.selection = tint.opacity(0.35);
         t.colors.slider_bar = tint;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::Hsla;
+
+    use super::{BACKGROUND, CARD, FAINT_TEXT, INK, MUTED_TEXT, POPOVER, RAISED, RED, TEXT, grey, hex};
+
+    /// WCAG relative luminance.
+    fn luminance(c: Hsla) -> f32 {
+        let c = c.to_rgb();
+        let line = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * line(c.r) + 0.7152 * line(c.g) + 0.0722 * line(c.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_on_every_surface() {
+        for surface in [BACKGROUND, CARD, POPOVER] {
+            for text in [TEXT, MUTED_TEXT, FAINT_TEXT] {
+                let c = contrast(grey(text), grey(surface));
+                assert!(c >= 4.5, "text {text} on {surface}: {c:.2}");
+            }
+            assert!(contrast(hex(RED), grey(surface)) >= 4.5);
+        }
+        assert!(contrast(grey(MUTED_TEXT), grey(RAISED)) >= 4.5);
+        assert!(contrast(grey(INK), hex(RED)) >= 4.5);
+        assert!(contrast(grey(INK), grey(0.922)) >= 4.5);
+    }
+
+    #[test]
+    fn accents_stand_out() {
+        for a in patina_core::config::ACCENTS {
+            let c = contrast(hex(a.color), grey(CARD));
+            assert!(c >= 3.0, "{}: {c:.2}", a.id);
+        }
+    }
 }

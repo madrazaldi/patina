@@ -26,6 +26,8 @@ pub enum Route {
     Activity,
     Server,
     Settings,
+    /// A page the core describes, by its address.
+    Screen(String),
     Requests,
     /// A title on Seerr; `media_type` is `movie` or `tv`.
     Seerr { media_type: String, tmdb_id: i64 },
@@ -48,6 +50,9 @@ impl Route {
     /// "/item/100" style paths (`PATINA_ROUTE` in debug builds). A query (`/search?q=…`) is
     /// ignored here; see [`query`].
     pub fn parse(path: &str) -> Option<Self> {
+        if let Some(id) = path.strip_prefix("/screen/") {
+            return Some(Self::Screen(id.into()));
+        }
         let path = path.split_once('?').map_or(path, |(p, _)| p);
         let parts: Vec<&str> = path.split('/').collect();
         let a = parts.get(1).copied().unwrap_or("");

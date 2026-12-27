@@ -197,7 +197,7 @@ impl Watchlist {
                                 .xsmall()
                                 .icon(IconName::X)
                                 .bg(theme.background.opacity(0.8))
-                                .tooltip("Remove from watchlist")
+                                .named("Remove from watchlist")
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     let app = core(cx);

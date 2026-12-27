@@ -581,7 +581,17 @@ impl Render for Downloads {
         let mut page = widgets::page(if self.offline { "offline-downloads" } else { "downloads" }).child(widgets::page_head(
             "Downloads",
             Some(sub.into()),
-            Some(Button::new("open-folder").outline().icon(IconName::FolderOpen).label("Open folder").on_click(|_, _, cx| Self::open_folder(cx)).into_any_element()),
+            Some(
+                h_flex()
+                    .gap_2()
+                    .when(!self.offline, |d| {
+                        let to = |id: &'static str| move |_: &ClickEvent, _: &mut Window, cx: &mut App| crate::pages::screen::open(id, cx);
+                        d.child(Button::new("storage").outline().icon(IconName::HardDrive).label("Storage").on_click(to("storage")))
+                            .child(Button::new("sync").outline().icon(IconName::RefreshCw).label("Watch progress").on_click(to("sync")))
+                    })
+                    .child(Button::new("open-folder").outline().icon(IconName::FolderOpen).label("Open folder").on_click(|_, _, cx| Self::open_folder(cx)))
+                    .into_any_element(),
+            ),
             cx,
         ));
         if let Some(overview) = self.smart.clone() {
@@ -660,6 +670,7 @@ mod tests {
             validator: None,
             source_key: None,
             policy: None,
+            ..Default::default()
         }
     }
 
