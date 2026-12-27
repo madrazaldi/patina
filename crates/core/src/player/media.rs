@@ -65,7 +65,7 @@ impl Loaded {
 
 /// mpv's address for files played as one.
 pub(super) fn joined(files: &[(String, i64)]) -> String {
-    let files: Vec<(String, Option<f64>)> = files.iter().map(|(f, ms)| (f.clone(), (*ms > 0).then(|| *ms as f64 / 1000.0))).collect();
+    let files: Vec<(String, Option<f64>)> = files.iter().map(|(f, ms)| (f.clone(), (*ms > 0).then_some(*ms as f64 / 1000.0))).collect();
     patina_mpv::joined(&files)
 }
 

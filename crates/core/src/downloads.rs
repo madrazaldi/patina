@@ -362,7 +362,7 @@ pub(crate) fn expected_size(item: &Metadata, media_index: usize, quality: Option
     }
     let sizes: Option<i64> = media.parts.iter().map(|p| p.size.filter(|s| *s > 0)).sum();
     // Some servers leave the size out; the bitrate says roughly how big it is.
-    sizes.filter(|s| *s > 0).unwrap_or_else(|| media.bitrate.unwrap_or(0) * duration / 8)
+    sizes.filter(|s| *s > 0).unwrap_or(media.bitrate.unwrap_or(0) * duration / 8)
 }
 
 /// Queue the playable items for the session's server and account; those
