@@ -3,6 +3,7 @@ name = "patina-tui"
 description = "Patina's terminal client: a ratatui browser with Miller columns and a scriptable CLI"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

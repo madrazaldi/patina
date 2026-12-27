@@ -27,7 +27,7 @@ impl App {
             cursor: 0,
             loading: false,
             error: None,
-            hint: " enter apply · x delete · esc close ",
+            hint: " enter apply · H show on Home · x delete · esc close ",
         }));
     }
 
@@ -36,6 +36,7 @@ impl App {
         for saved_view in views::list(&self.core, &view.section) {
             let summary = saved::describe(&saved_view, &view.section_kind);
             let label = if summary.is_empty() { saved_view.name.clone() } else { format!("{}  ·  {summary}", saved_view.name) };
+            let label = if patina_core::discovery::on_home(&self.core, &saved_view.id) { format!("⌂ {label}") } else { label };
             rows.push((PickEntry::View(Box::new(saved_view)), label));
         }
         rows

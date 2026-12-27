@@ -155,8 +155,9 @@ impl App {
         }
         let Some(key) = item.rating_key.clone() else { return };
         let (core, title) = (self.core.clone(), item.full_title());
+        let on = item.server_id().map(str::to_string);
         self.spawn_op(Refresh::Nothing, async move {
-            let n = downloads::enqueue(&core, &key).await.map_err(err)?;
+            let n = downloads::enqueue_with(&core, on.as_deref(), &key, Default::default()).await.map_err(err)?;
             Ok(Some(match n {
                 0 => format!("{title} is already downloaded"),
                 1 => format!("Downloading {title} to {}", core.settings().player.downloads_dir().display()),

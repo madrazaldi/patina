@@ -116,6 +116,7 @@ impl App {
         }
         rows.push((MenuAction::Bulk(BulkOp::Clear), "Clear the marks", "esc"));
         let title = format!("{n} marked");
+        let rows = rows.into_iter().map(|(a, label, key)| (a, label.into(), key)).collect();
         self.modal = Some(Modal::Menu(Menu { title, rows, cursor: 0 }));
         true
     }

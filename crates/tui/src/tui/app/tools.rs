@@ -15,7 +15,14 @@ const LIBRARY_KINDS: [(&str, &str); 4] = [("movie", "Movies"), ("show", "TV Show
 impl App {
     pub(super) fn root_items(&self) -> Vec<Item> {
         if self.offline {
-            return vec![Item::nav("Downloads", Source::Downloads), Item::nav("Settings", Source::Settings)];
+            let screen = |id: &str, title: &str| Item::nav(title, Source::Screen(id.into()));
+            let mut items = vec![Item::nav("Downloads", Source::Downloads)];
+            if patina_core::cache::available(&self.core) {
+                let act = patina_core::screens::action("browse-offline", "Browse the saved library");
+                items.push(rows::Row::new("browse-offline", Act::Do(vec![act])).glyph("›", rows::Tone::Accent).text("The libraries as they were last seen. Downloads play; the rest waits for the server.").item("Browse the saved library"));
+            }
+            items.extend([screen("sync", "Watch progress to sync"), screen("storage", "Storage"), screen("diagnostics", "Diagnostics"), Item::nav("Settings", Source::Settings)]);
+            return items;
         }
         let mut items = vec![Item::nav("Home", Source::Home)];
         items.extend(self.sections.iter().cloned());
@@ -25,6 +32,13 @@ impl App {
             Item::nav("Pick something to watch", Source::Pick),
             Item::nav("Search", Source::Search),
         ]);
+        let several = self.session.as_ref().is_some_and(|s| s.servers.len() > 1);
+        let discover = patina_core::screens::MENU.iter().filter(|(id, ..)| match *id {
+            "everywhere" | "library?kind=movie" | "library?kind=show" => several,
+            "sync" => !self.waiting.is_empty(),
+            _ => true,
+        });
+        items.push(Item::group("Discover & statistics", Source::Group(Group::Discover), discover.map(|(id, title, _)| Item::nav(title, Source::Screen((*id).into()))).collect()));
         // Like the GUI's sidebar, Downloads only shows once there is one (or a smart download policy).
         if !self.downloads.is_empty() || patina_core::smart::overview(&self.core).policies.iter().any(|p| p.active) {
             items.push(Item::nav("Downloads", Source::Downloads));
@@ -76,7 +90,7 @@ impl App {
                 items
             }
             Source::Settings => {
-                rows::settings(&self.core.settings(), self.mpv_probe.as_ref(), self.session.as_ref(), self.offline, self.auto_prefs().as_ref())
+                rows::settings(&self.core.settings(), self.mpv_probe.as_ref(), self.session.as_ref(), self.offline, self.auto_prefs().as_ref(), patina_core::form::groups(&self.core))
             }
             Source::ServerLibraries => rows::libraries(&self.sections, &self.activities),
             Source::Pick => pick::screen(&self.pick),
@@ -131,6 +145,13 @@ impl App {
         let Some(r) = item.row.as_deref() else { return };
         use RowOp::*;
         let op = match &r.act {
+            Act::Do(actions) => {
+                if let Some(a) = actions.first() {
+                    self.run_action(a.clone());
+                }
+                return;
+            }
+            Act::Field(f) => return self.change_field((**f).clone()),
             Act::Download(d) if d.state == State::Done => Play,
             Act::Download(d) if matches!(d.state, State::Failed | State::Paused) => Retry,
             Act::Download(d) if matches!(d.state, State::Queued | State::Downloading) => PauseDownload,
@@ -166,6 +187,11 @@ impl App {
 
     pub(super) fn row_menu(&mut self, item: Item) {
         let Some(r) = item.row.as_deref() else { return };
+        if let Act::Do(actions) = &r.act {
+            let rows = actions.iter().enumerate().map(|(i, a)| (MenuAction::Do(Box::new(a.clone())), a.label.clone().into(), if i == 0 { "enter" } else { "" })).collect();
+            self.modal = Some(Modal::Menu(Menu { title: item.title().to_string(), rows, cursor: 0 }));
+            return;
+        }
         use RowOp::*;
         let mut rows: Vec<(RowOp, &'static str, &'static str)> = Vec::new();
         match &r.act {
@@ -243,7 +269,7 @@ impl App {
         if rows.is_empty() {
             return;
         }
-        let rows = rows.into_iter().map(|(op, label, key)| (MenuAction::Row(op), label, key)).collect();
+        let rows = rows.into_iter().map(|(op, label, key)| (MenuAction::Row(op), label.into(), key)).collect();
         self.modal = Some(Modal::Menu(Menu { title: item.title().to_string(), rows, cursor: 0 }));
     }
 
@@ -479,6 +505,100 @@ impl App {
             session::switch_server(&core, &id).await.map_err(err)?;
             Ok(None)
         });
+    }
+
+    // ---- what the core offers ------------------------------------------------
+
+    /// Carry out an action, after asking when it can't be taken back.
+    pub(super) fn run_action(&mut self, a: patina_core::screens::Action) {
+        match a.confirm {
+            Some(message) => self.modal = Some(Modal::Confirm(Confirm { message, action: ConfirmAction::Do(a.id) })),
+            None => self.act(a.id),
+        }
+    }
+
+    pub(super) fn act(&mut self, id: String) {
+        // Screens open right away; the rest runs in the background.
+        if let Some(screen) = id.strip_prefix("open:") {
+            return self.open_screen(screen);
+        }
+        self.pending += 1;
+        let (core, tx) = (self.core.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(Msg::Acted(patina_core::screens::act(&core, &id).await.map_err(err)));
+        });
+    }
+
+    /// Open one of the core's screens; another view of the same screen replaces it.
+    pub(super) fn open_screen(&mut self, id: &str) {
+        let name = |id: &str| id.split('?').next().unwrap_or("").to_string();
+        let title = patina_core::screens::MENU.iter().find(|(m, ..)| *m == id).or_else(|| patina_core::screens::MENU.iter().find(|(m, ..)| name(m) == name(id))).map(|(_, t, _)| *t);
+        let title = title.unwrap_or(match name(id).as_str() {
+            "versions" => "Versions",
+            "year" => "Year in review",
+            _ => "Playback",
+        });
+        self.search = None;
+        let same = self.columns.last().is_some_and(|c| matches!(&c.source, Source::Screen(s) if name(s) == name(id)));
+        if same && let Some(col) = self.columns.last_mut() {
+            col.source = Source::Screen(id.into());
+            return self.load(self.columns.len() - 1);
+        }
+        self.open_source(title.into(), Source::Screen(id.into()), Vec::new());
+    }
+
+    pub(super) fn on_acted(&mut self, result: Result<patina_core::screens::Outcome, String>) {
+        self.pending = self.pending.saturating_sub(1);
+        let done = match result {
+            Ok(o) => o,
+            Err(e) => return self.error(e),
+        };
+        if let Some(t) = done.toast {
+            self.info(t);
+        }
+        if let Some(url) = done.url
+            && let Err(e) = open::that_detached(&url)
+        {
+            self.error(format!("Couldn't open a browser: {e}"));
+        }
+        if done.reload {
+            for idx in 0..self.columns.len() {
+                if matches!(self.columns[idx].source, Source::Screen(_) | Source::Home) {
+                    self.load(idx);
+                }
+            }
+        }
+        match done.screen.as_deref() {
+            Some("home") => {
+                self.columns.truncate(1);
+                self.drill();
+            }
+            Some(id) => self.open_screen(id),
+            None => {}
+        }
+    }
+
+    fn change_field(&mut self, f: patina_core::form::Field) {
+        use patina_core::form::Kind;
+        let now = rows::plain(&f.value);
+        match f.control {
+            Kind::Toggle => self.save_field(&f.key, (now != "true").into()),
+            Kind::Choice { options } => {
+                let rows = options.into_iter().map(|(v, l)| (PickEntry::Text(v.clone()), format!("{} {l}", if v == now { "●" } else { " " }))).collect();
+                self.open_picker(f.label, PickKind::Field(f.key), " enter choose · esc cancel ", async move { Ok(rows) });
+            }
+            Kind::Number { min, max, unit, .. } => {
+                self.modal = Some(Modal::Input(Input { title: f.label, hint: format!("{min} to {max} {unit}"), value: now, purpose: InputPurpose::Field(f.key) }))
+            }
+            Kind::Text { placeholder } => self.modal = Some(Modal::Input(Input { title: f.label, hint: placeholder, value: now, purpose: InputPurpose::Field(f.key) })),
+        }
+    }
+
+    pub(super) fn save_field(&mut self, key: &str, value: serde_json::Value) {
+        if let Err(e) = patina_core::form::set(&self.core, key, value) {
+            self.error(err(e));
+        }
+        self.refresh_local(&Source::Settings);
     }
 
     // ---- settings ------------------------------------------------------------

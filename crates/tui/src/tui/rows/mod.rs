@@ -15,9 +15,11 @@ use crate::format;
 use crate::item::Item;
 
 mod live;
+mod screen;
 mod server;
 
 pub use live::*;
+pub use screen::*;
 pub use server::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +48,10 @@ pub struct Row {
 
 #[derive(Debug, Clone)]
 pub enum Act {
+    /// What the core offers for a row of one of its screens; enter does the first.
+    Do(Vec<patina_core::screens::Action>),
+    /// A setting every front end shows the same way.
+    Field(Box<patina_core::form::Field>),
     Info,
     Heading,
     Download(Box<Download>),
@@ -406,7 +412,7 @@ pub fn auto_row(f: AutoField, rules: &patina_core::prefs::Rules, unset: &str) ->
 
 /// The Settings screen: player settings (shared with the GUI), the terminal
 /// client's own, the account and where things are saved.
-pub fn settings(s: &Settings, probe: Option<&Result<String, String>>, session: Option<&SessionView>, offline: bool, auto: Option<&AutoPrefs>) -> Vec<Item> {
+pub fn settings(s: &Settings, probe: Option<&Result<String, String>>, session: Option<&SessionView>, offline: bool, auto: Option<&AutoPrefs>, shared: Vec<patina_core::form::Group>) -> Vec<Item> {
     let p = &s.player;
     let set = |key: SettingKey, title: &str, value: String, text: &str| {
         let tone = if value == "on" { Tone::Accent } else { Tone::Dim };
@@ -482,6 +488,10 @@ pub fn settings(s: &Settings, probe: Option<&Result<String, String>>, session: O
                 out.push(row.item(s.title.clone()));
             }
         }
+    }
+    for g in shared {
+        out.push(heading(&g.title));
+        out.extend(g.fields.into_iter().map(field));
     }
     out.extend([
         heading("Terminal"),
@@ -560,6 +570,7 @@ mod tests {
             error: None,
             added_at: 0,
             account: String::new(), validator: None, source_key: None, policy: None,
+            ..Default::default()
         }
     }
 
@@ -658,7 +669,7 @@ mod tests {
         let mut show = patina_core::prefs::Rules::default();
         AutoField::Subtitles.set(&mut show, "off");
         let auto = AutoPrefs { profile, shows: vec![patina_core::prefs::ShowRules { rating_key: "9".into(), title: "Dark".into(), rules: show }] };
-        let rows = settings(&Settings::default(), None, None, false, Some(&auto));
+        let rows = settings(&Settings::default(), None, None, false, Some(&auto), Vec::new());
         let titles: Vec<&str> = rows.iter().map(|i| i.title()).collect();
         let at = titles.iter().position(|t| *t == "Automatic playback").unwrap();
         assert_eq!(titles[at + 1], "Audio languages");
@@ -668,7 +679,7 @@ mod tests {
         let dark = rows.iter().find(|i| i.title() == "Dark").unwrap();
         assert_eq!(dark.row.as_ref().unwrap().note, "subtitles off");
         // Signed out: no section.
-        let signed_out = settings(&Settings::default(), None, None, false, None);
+        let signed_out = settings(&Settings::default(), None, None, false, None, Vec::new());
         assert!(!signed_out.iter().any(|i| i.title() == "Automatic playback"));
     }
 }

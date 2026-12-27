@@ -130,6 +130,9 @@ fn meta(item: &Item, ctx: &RowCtx) -> (String, Style) {
     if let Some(r) = &item.row {
         return (truncate(&r.note, 32), dim);
     }
+    if let Some(note) = item.extra.get("patinaNote").and_then(|v| v.as_str()) {
+        return (truncate(note, 32), dim);
+    }
     if ctx.history {
         let when = item.viewed_at.map(format::relative).unwrap_or_default();
         return match item.extra.get("accountName").and_then(|v| v.as_str()) {

@@ -84,6 +84,9 @@ pub enum Command {
         /// Defaults to the configured quality.
         #[arg(long)]
         quality: Option<String>,
+        /// Play the copy that suits this connection and your preferences best, from any server.
+        #[arg(long)]
+        recommended: bool,
     },
     /// Play the queue that was playing when Patina last stopped, from where it stopped.
     Resume,
@@ -129,6 +132,20 @@ pub enum Command {
     },
     /// Print a direct stream URL for an item (contains your token).
     Url { rating_key: String },
+    /// Check mpv, folders, the sign-in and the connection to every server; exits with an error when something is broken.
+    Doctor {
+        /// Also save a report without tokens, names or addresses, to attach to a bug report.
+        #[arg(long)]
+        report: bool,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Show one of Patina's screens, such as tonight, stats, storage or calendar; without a name, list them.
+    Show {
+        screen: Option<String>,
+        #[command(flatten)]
+        out: Output,
+    },
     /// Print the config file path.
     ConfigPath,
 }
@@ -198,6 +215,21 @@ pub enum UsersAction {
 
 #[derive(Subcommand)]
 pub enum DownloadsAction {
+    /// Download an item, or a whole show, season or album, and wait for it.
+    Add {
+        rating_key: String,
+        /// `original`, or a size the server converts to first, such as 720p.
+        #[arg(long)]
+        quality: Option<String>,
+        /// Which version, counted from 0; your preferences choose without it.
+        #[arg(long)]
+        version: Option<usize>,
+    },
+    /// Watch progress the server hasn't been told about yet; `--retry` sends it now.
+    Sync {
+        #[arg(long)]
+        retry: bool,
+    },
     /// Smart downloads: list the policies, or change them.
     Policy {
         #[command(subcommand)]
