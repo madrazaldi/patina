@@ -203,6 +203,15 @@ struct LibraryScreen: View {
                             naming = true
                         }
                         if !model.savedViews.isEmpty {
+                            Menu("Show on Home", systemImage: "house") {
+                                ForEach(model.savedViews) { v in
+                                    Button(v.name) {
+                                        store.run(CoreScreen.Action(id: "home-row:\(v.id)", label: v.name, selected: false)) {
+                                            store.refresh()
+                                        }
+                                    }
+                                }
+                            }
                             Menu("Remove View", systemImage: "trash") {
                                 ForEach(model.savedViews) { v in
                                     Button(v.name, role: .destructive) { model.removeView(v) }

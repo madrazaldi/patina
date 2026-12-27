@@ -20,6 +20,7 @@ struct SettingsScreen: View {
             AutomaticPlaybackSettings()
             AppearanceSettings()
             DownloadSettings()
+            SharedSettings()
             SeerrSettingsSection()
             DiagnosticsSettings()
             AboutSettings()

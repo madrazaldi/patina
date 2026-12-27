@@ -113,7 +113,13 @@ struct Gate: View {
                 primary("Try Again") {
                     Task { await Commands.retry(store.app) }
                 }
+                if store.menu.offline {
+                    secondary("Browse the Saved Library") {
+                        store.run(CoreScreen.Action(id: "browse-offline", label: "Browse"))
+                    }
+                }
                 secondary("Sign Out") { store.signOut() }
+                link("Find Out What Is Wrong") { store.sheet = .screen("diagnostics") }
             }
         case .pickServer(let servers, let user):
             serverPicker(servers, user)

@@ -52,7 +52,11 @@ struct DownloadsScreen: View {
         }
         .navigationTitle("Downloads")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Watch Progress to Sync", systemImage: "arrow.triangle.2.circlepath") {
+                    store.navigate(to: .screen(id: "sync"))
+                }
+                Button("Storage", systemImage: "internaldrive") { store.navigate(to: .screen(id: "storage")) }
                 Button("Show in Files", systemImage: "folder") {
                     store.perform { try await Commands.openDownloadsFolder(store.app, store.host) }
                 }

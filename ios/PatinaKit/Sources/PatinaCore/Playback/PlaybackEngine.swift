@@ -28,11 +28,13 @@ nonisolated public struct EngineLoad: Sendable, Equatable {
     public var live: Bool
     /// What the lock screen and Control Center show.
     public var nowPlaying: NowPlayingCard
+    /// Set when `url` is one of several files that make up the item.
+    public var timeline: EngineTimeline?
 
     public init(
         url: URL, startSeconds: Double = 0, httpHeaders: [String: String] = [:], audioStreamIndex: Int? = nil,
         subtitle: EngineSubtitle? = nil, externalSubtitles: [ExternalSubtitle] = [], audioOnly: Bool = false,
-        live: Bool = false, nowPlaying: NowPlayingCard = NowPlayingCard(title: "")
+        live: Bool = false, nowPlaying: NowPlayingCard = NowPlayingCard(title: ""), timeline: EngineTimeline? = nil
     ) {
         self.url = url
         self.startSeconds = startSeconds
@@ -43,7 +45,36 @@ nonisolated public struct EngineLoad: Sendable, Equatable {
         self.audioOnly = audioOnly
         self.live = live
         self.nowPlaying = nowPlaying
+        self.timeline = timeline
     }
+}
+
+/// Where the open file sits in a film that comes in several files.
+nonisolated public struct EngineTimeline: Sendable, Equatable {
+    public var offsetSeconds: Double
+    public var totalSeconds: Double
+
+    public init(offsetSeconds: Double, totalSeconds: Double) {
+        self.offsetSeconds = offsetSeconds
+        self.totalSeconds = totalSeconds
+    }
+}
+
+/// How and when to draw subtitles: the settings' style and what was changed for this playback.
+nonisolated public struct SubtitleLook: Sendable, Equatable {
+    /// Later when positive, earlier when negative.
+    public var delaySeconds = 0.0
+    /// 1 is normal.
+    public var scale = 1.0
+    /// Percent of the picture's height; 100 is the bottom.
+    public var position = 100.0
+    /// `#RRGGBB`.
+    public var color: String?
+    public var font: String?
+    /// A box behind each line instead of an outline; `nil` leaves it to the screen.
+    public var box: Bool?
+
+    public init() {}
 }
 
 /// A subtitle choice.
@@ -212,6 +243,8 @@ public protocol PlaybackEngine: AnyObject {
     func selectAudio(streamIndex: Int) async
     /// Show a subtitle, or none.
     func selectSubtitle(_ subtitle: EngineSubtitle?)
+    /// Draw subtitles this way from now on.
+    func setSubtitleLook(_ look: SubtitleLook)
     /// Stop and release the item. The engine is idle afterwards.
     func stop()
 
@@ -228,4 +261,5 @@ public protocol PlaybackEngine: AnyObject {
 
 extension PlaybackEngine {
     public func setRemoteQueue(hasPrevious: Bool, hasNext: Bool) {}
+    public func setSubtitleLook(_ look: SubtitleLook) {}
 }

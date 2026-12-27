@@ -181,6 +181,13 @@ impl Core {
         patina_core::images::download_poster(&self.app, &id).map(|(bytes, _)| bytes)
     }
 
+    /// The preview picture (JPEG) of what plays at `ms`, when the server made some.
+    pub async fn seek_preview(&self, ms: i64) -> Option<Vec<u8>> {
+        let app = self.app.clone();
+        let found = self.runtime.spawn(async move { patina_core::bif::current(&app).await }).await.ok()??;
+        Some(found.at(ms).1.to_vec())
+    }
+
     /// The state the screens start from, as JSON.
     pub fn snapshot(&self) -> String {
         serde_json::to_string(&self.app.snapshot()).unwrap_or_else(|_| "{}".into())

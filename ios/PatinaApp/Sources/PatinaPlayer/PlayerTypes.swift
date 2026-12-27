@@ -139,7 +139,7 @@ extension PlayerTransportState {
     /// The state of an `AetherPlaybackEngine`, for a screen that plays through one directly.
     public init(player: AetherPlaybackEngine, hasPrevious: Bool = false, hasNext: Bool = false, markers: [PlayerMarkerRange] = []) {
         self.init(
-            position: player.position, duration: player.duration, buffered: player.bufferedPosition,
+            position: player.itemPosition, duration: player.itemDuration, buffered: player.itemBuffered,
             isPaused: player.isPaused, isWaiting: player.phase.isWaiting, isLive: player.isLive,
             canSeek: player.hasItem && (player.duration ?? 0) > 0, hasPrevious: hasPrevious, hasNext: hasNext,
             chapters: player.chapters.map(\.startSeconds), markers: markers,

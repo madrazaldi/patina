@@ -16,6 +16,8 @@ public enum Destination: Hashable, Sendable {
     case activity
     case server
     case settings
+    /// A core screen of the Discover group.
+    case screen(id: String)
     case library(id: String)
     /// iPhone: the list of libraries.
     case libraries
@@ -36,6 +38,7 @@ public enum Destination: Hashable, Sendable {
         case .activity: .activity
         case .server: .server
         case .settings: .settings
+        case .screen(let id): .screen(id: id)
         case .library(let id): .library(id: id)
         case .libraries, .more: nil
         }
@@ -54,6 +57,7 @@ public enum Destination: Hashable, Sendable {
         case .activity: "Activity"
         case .server: "Server"
         case .settings: "Settings"
+        case .screen: "Discover"
         case .library: "Library"
         case .libraries: "Libraries"
         case .more: "More"
@@ -73,6 +77,7 @@ public enum Destination: Hashable, Sendable {
         case .activity: "waveform.path.ecg"
         case .server: "server.rack"
         case .settings: "gearshape"
+        case .screen(let id): Self.icon(screen: id)
         case .library: "folder"
         case .libraries: "square.stack"
         case .more: "ellipsis.circle"
@@ -90,8 +95,33 @@ public enum Destination: Hashable, Sendable {
         }
     }
 
+    /// Icon of a screen of the core's menu.
+    static func icon(screen id: String) -> String {
+        switch id.prefix(while: { $0 != "?" }) {
+        case "everywhere": "square.stack.3d.up"
+        case "tonight": "moon.stars"
+        case "backlog": "hourglass"
+        case "calendar": "calendar"
+        case "library": id.contains("show") ? "tv" : "film"
+        case "watchlist": "mappin.and.ellipse"
+        case "stats": "chart.bar"
+        case "servers": "server.rack"
+        case "sync": "arrow.triangle.2.circlepath"
+        case "storage": "internaldrive"
+        case "hidden": "eye.slash"
+        case "diagnostics": "stethoscope"
+        case "setup": "checklist"
+        default: "sparkles"
+        }
+    }
+
     /// The destinations the iPhone's More tab lists, in order.
     static let moreEntries: [Destination] = [.pick, .playlists, .watchlist, .livetv, .requests, .activity, .server, .settings]
+
+    /// The core screens the sidebar lists.
+    static let menuScreens: Set<String> = [
+        "everywhere", "tonight", "backlog", "calendar", "library?kind=movie", "library?kind=show", "watchlist", "stats",
+    ]
 
     /// Where `route` lives when it is one of the top-level places: the destination and the
     /// stack to show in it. `nil` for anything that is pushed onto the current stack.
@@ -110,6 +140,8 @@ public enum Destination: Hashable, Sendable {
             case .server: .server
             case .settings: .settings
             case .library(let id): .library(id: id)
+            // Those of the menu have a place of their own; the rest open where you are.
+            case .screen(let id): compact || !Self.menuScreens.contains(id) ? nil : .screen(id: id)
             case .item, .browse, .playlist, .seerr: nil
             }
         guard let top else { return nil }

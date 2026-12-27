@@ -17,6 +17,10 @@ public nonisolated struct PlaybackState: Sendable, Equatable, Codable {
     /// Index into `chapters` of the playing chapter.
     public var chapter: Int?
     public var diagnostics: Controls.Diagnostics
+    /// Playback waits before the next episode.
+    public var pause: Controls.Pause?
+    /// Something better to play, offered when this copy keeps stopping to buffer.
+    public var advice: Controls.Advice?
 }
 
 public enum Controls {
@@ -65,6 +69,12 @@ public enum Controls {
         case sleepEndOfItem
         /// Off, then each of `SLEEP_PRESETS`, then the end of the item, then off.
         case cycleSleep
+        /// Start the episodes of this show at the current speed from now on.
+        case rememberSpeed
+        /// End the intermission or the countdown to the next episode.
+        case `continue`
+        case acceptAdvice
+        case dismissAdvice
 
         private enum Keys: String, CodingKey {
             case kind, value, delta, on, mode, index, minutes
@@ -105,8 +115,26 @@ public enum Controls {
                 try c.encode(max(m, 0), forKey: .minutes)
             case .sleepEndOfItem: try c.encode("sleepEndOfItem", forKey: .kind)
             case .cycleSleep: try c.encode("cycleSleep", forKey: .kind)
+            case .rememberSpeed: try c.encode("rememberSpeed", forKey: .kind)
+            case .continue: try c.encode("continue", forKey: .kind)
+            case .acceptAdvice: try c.encode("acceptAdvice", forKey: .kind)
+            case .dismissAdvice: try c.encode("dismissAdvice", forKey: .kind)
             }
         }
+    }
+
+    public nonisolated struct Pause: Sendable, Equatable, Codable {
+        /// `upNext` (a countdown) or `intermission`.
+        public var kind: String
+        /// What plays next.
+        public var title: String
+        /// When it goes on by itself (ms since the epoch); `nil` waits for you.
+        public var untilMs: Int?
+    }
+
+    public nonisolated struct Advice: Sendable, Equatable, Codable {
+        public var title: String
+        public var detail: String
     }
 
     public nonisolated struct ChapterView: Sendable, Equatable, Codable {

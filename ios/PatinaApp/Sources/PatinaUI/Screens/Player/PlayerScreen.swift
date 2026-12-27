@@ -82,6 +82,8 @@ struct VideoPlayer: View {
     @AppStorage("player.subtitleBackground") private var subtitleBackground = SubtitleStyle.Background.outline
     @State private var panel: PlayerPanel?
     @State private var diagnostics = false
+    /// The server has preview pictures for what plays.
+    @State private var previews = false
     /// Where the "Up next" countdown started.
     @State private var upNextFrom: Double?
 
@@ -135,7 +137,8 @@ struct VideoPlayer: View {
                 .tint(store.accent)
                 .preferredColorScheme(.dark)
         }
-        .onChange(of: np.ending, initial: true) { upNextFrom = np.ending ? engine.position : nil }
+        .onChange(of: np.ending, initial: true) { upNextFrom = np.ending ? engine.itemPosition : nil }
+        .task(id: np.uid) { previews = !np.live && !np.local ? await Commands.seekPreview(store.app, ms: 0) != nil : false }
         .onAppear { Orientation.landscape(true) }
         .onDisappear { Orientation.landscape(false) }
     }
@@ -144,11 +147,12 @@ struct VideoPlayer: View {
 
     private var transport: PlayerTransportState {
         var s = PlayerTransportState(
-            player: engine, hasPrevious: np.queuePos > 0 || engine.position > 3, hasNext: np.queuePos + 1 < np.queueLen,
+            player: engine, hasPrevious: np.queuePos > 0 || engine.itemPosition > 3, hasNext: np.queuePos + 1 < np.queueLen,
             markers: PlayerScreenModel.markers(np.item))
         if let chapters = store.playback?.chapters, !chapters.isEmpty {
             s.chapters = chapters.map { Double($0.timeMs) / 1000 }
         }
+        s.supportsThumbnails = s.supportsThumbnails || previews
         if np.live {
             s.isLive = true
             s.canSeek = false
@@ -171,9 +175,12 @@ struct VideoPlayer: View {
             let normal: Double = store.playback?.speed ?? 1
             engine.setRate(on ? 2 : normal)
         }
-        var thumbnail: ((Double) async -> CGImage?)?
-        if state.supportsThumbnails {
-            thumbnail = { seconds in await engine.scrubThumbnail(at: seconds) }
+        // The server's preview pictures cover the whole film; the engine's only what is buffered.
+        let thumbnail: ((Double) async -> CGImage?)? = { seconds in
+            if let data = await Commands.seekPreview(app, ms: Int(seconds * 1000)), let picture = UIImage(data: data)?.cgImage {
+                return picture
+            }
+            return await engine.scrubThumbnail(at: seconds)
         }
         return PlayerTransportActions(
             togglePause: togglePause, seek: seek, previous: previous, next: next, close: close,
@@ -185,7 +192,13 @@ struct VideoPlayer: View {
 
     @ViewBuilder
     private func prompt(_ state: PlayerTransportState) -> some View {
-        if let marker = np.marker {
+        if let pause = store.playback?.pause {
+            IntermissionCard(pause: pause) { Commands.tune(store.app, command: .continue) }
+        } else if let advice = store.playback?.advice {
+            AdviceCard(
+                advice: advice, accept: { Commands.tune(store.app, command: .acceptAdvice) },
+                dismiss: { Commands.tune(store.app, command: .dismissAdvice) })
+        } else if let marker = np.marker {
             PlayerSkipPill(PlayerScreenModel.skipTitle(marker, np: np)) {
                 Haptics.tap()
                 Commands.skipMarker(store.app)
@@ -234,6 +247,12 @@ struct VideoPlayer: View {
         }
         Menu {
             SpeedPicker(engine: engine)
+            if Metadata.kind(np.item) == "episode" {
+                Button("Remember for This Show", systemImage: "pin") {
+                    Commands.tune(store.app, command: .rememberSpeed)
+                    store.toast("This show will play at this speed")
+                }
+            }
         } label: {
             PlayerIcon(systemName: "gauge.with.dots.needle.67percent")
         }
@@ -248,6 +267,7 @@ struct VideoPlayer: View {
                 Button("Picture in Picture", systemImage: "pip.enter") { engine.pictureInPicture.start() }
             }
             PlaybackMenuItems(np: np, panel: $panel)
+            Button("Tracks, Timing and Statistics", systemImage: "slider.horizontal.3") { panel = .playing }
             Toggle("Diagnostics", systemImage: "waveform.path.ecg", isOn: $diagnostics)
             Section {
                 Button("Stop Playback", systemImage: "stop.fill", role: .destructive) {
@@ -258,6 +278,60 @@ struct VideoPlayer: View {
             PlayerIcon(systemName: "ellipsis")
         }
         .accessibilityLabel("More")
+    }
+}
+
+/// The wait before the next episode: an intermission, or the countdown to it.
+private struct IntermissionCard: View {
+    let pause: Controls.Pause
+    let go: () -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            PromptCard(
+                title: pause.kind == "intermission" ? "Intermission" : "Up Next",
+                detail: [pause.title, left(context.date)].compactMap(\.self).joined(separator: " · ")
+            ) {
+                Button("Continue Now", action: go).buttonStyle(.borderedProminent).foregroundStyle(.black)
+            }
+        }
+    }
+
+    private func left(_ now: Date) -> String? {
+        guard let until = pause.untilMs else { return nil }
+        let s = max(0, Int((Double(until) / 1000 - now.timeIntervalSince1970).rounded(.up)))
+        return s >= 60 ? "\(s / 60):\(String(format: "%02d", s % 60))" : "\(s) s"
+    }
+}
+
+/// Playback keeps stopping: another copy would do better here.
+private struct AdviceCard: View {
+    let advice: Controls.Advice
+    let accept: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        PromptCard(title: advice.title, detail: advice.detail) {
+            Button("Switch", action: accept).buttonStyle(.borderedProminent).foregroundStyle(.black)
+            Button("Keep This One", action: dismiss).buttonStyle(.bordered)
+        }
+    }
+}
+
+private struct PromptCard<Buttons: View>: View {
+    let title: String
+    let detail: String
+    @ViewBuilder let buttons: Buttons
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.8))
+            HStack { buttons }
+        }
+        .padding(16)
+        .frame(maxWidth: 360, alignment: .leading)
+        .background(.ultraThinMaterial, in: .rect(cornerRadius: 16, style: .continuous))
     }
 }
 

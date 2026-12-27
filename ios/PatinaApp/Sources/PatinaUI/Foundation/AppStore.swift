@@ -2,6 +2,7 @@
 // (it is the `EventSink` of the `AppState` it owns), mirrors what the screens read, and
 // holds the UI-only state: navigation, the open sheet, the confirmation, toasts.
 
+import Network
 import Observation
 import PatinaCore
 import PatinaPlayer
@@ -43,6 +44,8 @@ public enum ItemSheet: Identifiable {
     case customizeHome
     /// Keep the next unwatched items of a show, season or playlist downloaded.
     case keepDownloaded(Metadata)
+    /// A screen the core describes, over whatever is open.
+    case screen(String)
 
     public var id: String {
         switch self {
@@ -55,6 +58,7 @@ public enum ItemSheet: Identifiable {
         case .switchUser: "switchUser"
         case .customizeHome: "customizeHome"
         case .keepDownloaded(let m): "keep:\(m.ratingKey ?? "")"
+        case .screen(let id): "screen:\(id)"
         }
     }
 }
@@ -118,6 +122,9 @@ public final class AppStore: EventSink {
     /// Bumped to put the cursor in the search field (⌘F).
     public var searchFocusRequest = 0
 
+    /// Watches how the device is connected, for "Wi-Fi only" and the choice of a version.
+    @ObservationIgnored private let links = NWPathMonitor()
+    @ObservationIgnored private var guided = false
     @ObservationIgnored private var toastId = 0
     @ObservationIgnored private var pending: Changes?
     @ObservationIgnored private var log: [ChangeLog] = []
@@ -151,6 +158,14 @@ public final class AppStore: EventSink {
         seerr = PendingCommands.seerrConfigured(app)
         if start {
             let app = app!
+            links.pathUpdateHandler = { path in
+                let link: NetworkLink =
+                    path.status != .satisfied ? .offline
+                    : path.isExpensive || path.usesInterfaceType(.cellular) ? .cellular
+                    : path.usesInterfaceType(.wifi) ? .wifi : path.usesInterfaceType(.wiredEthernet) ? .wired : .unknown
+                Task { @MainActor in Commands.setLink(app, link: link) }
+            }
+            links.start(queue: .main)
             do {
                 let engine = try AetherPlaybackEngine()
                 Player.attach(app, engine)
@@ -258,6 +273,11 @@ public final class AppStore: EventSink {
 
     private func onReady() {
         checkLiveTv()
+        // The setup guide, once, until it is finished.
+        if !guided, ProcessInfo.processInfo.environment["PATINA_ROUTE"] == nil, menu.setup {
+            guided = true
+            sheet = .screen("setup")
+        }
         #if DEBUG
             // Debug builds: PATINA_ROUTE=/item/100 (or /search?q=…) opens a page, as the desktop
             // dev build does.

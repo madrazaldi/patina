@@ -35,6 +35,7 @@ struct RouteDestination: View {
         case .server: ServerScreen()
         case .settings: SettingsScreen()
         case .requests: RequestsScreen()
+        case .screen(let id): CoreScreenView(id: id).id(id)
         case .seerr(let mediaType, let tmdbId): SeerrTitleScreen(mediaType: mediaType, tmdbId: tmdbId)
         }
     }

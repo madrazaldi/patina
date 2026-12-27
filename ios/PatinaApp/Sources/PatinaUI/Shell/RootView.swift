@@ -8,6 +8,16 @@ import SwiftUI
 
 public struct RootView: View {
     @State private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    /// The setting, or what iOS says while it is "As the system does".
+    private var reduceMotion: Bool {
+        switch store.settings?.reduceMotion {
+        case "on": true
+        case "off": false
+        default: systemReduceMotion
+        }
+    }
 
     public init() {
         _store = State(initialValue: AppStore())
@@ -61,6 +71,7 @@ public struct RootView: View {
             if let text = c.text { Text(text) }
         }
         .environment(store)
+        .transaction { if reduceMotion { $0.animation = nil } }
         .tint(store.accent)
         .preferredColorScheme(.dark)
         .focusedSceneValue(\.patinaStore, store)
@@ -81,6 +92,7 @@ struct SheetHost: View {
         case .subtitle(let item): SubtitleSheet(item: item)
         case .switchUser: SwitchUserSheet()
         case .customizeHome: CustomizeHomeSheet()
+        case .screen(let id): CoreScreenSheet(id: id)
         case .keepDownloaded(let m):
             SmartPolicySheet(mode: .create(ratingKey: Metadata.ratingKey(m), title: Metadata.title(m)))
         }

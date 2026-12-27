@@ -116,6 +116,11 @@ struct Sidebar: View {
                 if store.seerr { row(.requests) }
                 row(.downloads, badge: activeDownloads)
             }
+            Section("Discover") {
+                ForEach(discover) { e in
+                    Label(e.title, systemImage: Destination.icon(screen: e.id)).tag(Destination.screen(id: e.id))
+                }
+            }
             if !store.sections.isEmpty {
                 Section("Libraries") {
                     ForEach(store.sections, id: \.key) { s in
@@ -157,6 +162,10 @@ struct Sidebar: View {
                 .padding(.bottom, 8)
                 .background(.bar)
         }
+    }
+
+    private var discover: [CoreScreen.Menu.Entry] {
+        store.menu.entries.filter { Destination.menuScreens.contains($0.id) }
     }
 
     private var activeDownloads: Int {
@@ -251,6 +260,13 @@ struct MoreScreen: View {
                         NavigationLink(value: route) {
                             Label(d.title, systemImage: d.systemImage)
                         }
+                    }
+                }
+            }
+            Section("Discover") {
+                ForEach(store.menu.entries) { e in
+                    NavigationLink(value: Route.screen(id: e.id)) {
+                        Label(e.title, systemImage: Destination.icon(screen: e.id))
                     }
                 }
             }
