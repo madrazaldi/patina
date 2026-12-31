@@ -111,6 +111,10 @@ pub fn parse_version(line: &str) -> Option<Version> {
     (version.0 < 1000).then_some(version)
 }
 
+/// Subtitles without a line: stands in [`joined`] for a file that has none, so the ones after it
+/// keep their place.
+pub const NO_SUBTITLES: &str = "memory://WEBVTT\n\n";
+
 /// One address that plays several files after the other as a single one, with one timeline to
 /// seek in (mpv's EDL). `secs` is each file's length; without it mpv finds out by itself.
 pub fn joined(files: &[(String, Option<f64>)]) -> String {

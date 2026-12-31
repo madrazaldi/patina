@@ -106,17 +106,27 @@ pub(super) fn media_url(server: &PlexServer, item: &Metadata, media_index: usize
     Ok(Loaded::new(files, Vec::new()))
 }
 
-/// The subtitle files of `first` (a stream of the first part) in every part, when each part has
-/// its counterpart: the same language and kind, in the same order.
-pub(super) fn sidecar_files(parts: &[Part], first: &patina_plex::Stream) -> Vec<(String, i64)> {
+/// One subtitle track's file for each part, with the parts' lengths in ms. mpv gets empty
+/// subtitles where a part has none; when that can't work, the first file still serves its part.
+pub(super) fn fill_gaps(files: Vec<(Option<String>, i64)>) -> Vec<(String, i64)> {
+    let gaps = files.iter().any(|(f, _)| f.is_none());
+    // An embedded engine opens the files itself, and empty ones need every length to line up.
+    let fillable = !crate::platform::embedded() && files.iter().all(|(_, ms)| *ms > 0) && files.iter().skip(1).any(|(f, _)| f.is_some());
+    if gaps && !fillable {
+        return files.into_iter().next().and_then(|(f, _)| Some((f?, 0))).into_iter().collect();
+    }
+    files.into_iter().map(|(f, ms)| (f.unwrap_or_else(|| patina_mpv::NO_SUBTITLES.into()), ms)).collect()
+}
+
+/// The addresses of `first` (a subtitle stream of the first part) and its counterparts in the
+/// other parts: the same language and kind, in the same order.
+pub(super) fn sidecar_files(server: &PlexServer, parts: &[Part], first: &patina_plex::Stream) -> Vec<(String, i64)> {
     let same = |s: &patina_plex::Stream| {
         s.is_external() && s.language_code == first.language_code && s.forced == first.forced && s.hearing_impaired == first.hearing_impaired
     };
     let nth = parts.first().map_or(0, |p| p.subtitle_streams().filter(|s| same(s)).position(|s| s.id == first.id).unwrap_or(0));
-    let all: Option<Vec<(String, i64)>> =
-        parts.iter().map(|p| Some((p.subtitle_streams().filter(|s| same(s)).nth(nth)?.key.clone()?, p.duration.unwrap_or(0)))).collect();
-    // A counterpart is missing somewhere: the first part's file still serves the first part.
-    all.unwrap_or_else(|| first.key.clone().map(|k| vec![(k, 0)]).unwrap_or_default())
+    let url = |p: &Part| server.url(p.subtitle_streams().filter(|s| same(s)).nth(nth)?.key.as_deref()?).ok().map(|u| u.to_string());
+    fill_gaps(parts.iter().map(|p| (url(p), p.duration.unwrap_or(0))).collect())
 }
 
 /// The loadfile option an embedded engine reads (see [`crate::platform::Engine`]): what mpv would
@@ -149,7 +159,7 @@ pub(super) fn engine_hint(server: Option<&PlexServer>, item: &Metadata, media_in
                             "hearingImpaired": s.hearing_impaired,
                             "format": s.codec.clone().or_else(|| s.format.clone()),
                             "files": if parts.len() > 1 {
-                                sidecar_files(parts_of(item, media_index), s).into_iter().filter_map(|(key, _)| server.url(&key).ok()).map(|u| u.to_string()).collect()
+                                sidecar_files(server, parts_of(item, media_index), s).into_iter().map(|(url, _)| url).collect()
                             } else {
                                 Vec::new()
                             },
@@ -240,10 +250,7 @@ pub(super) async fn apply_plex_streams(server: &PlexServer, mpv: &Mpv, c: &mut C
     let selected_sub = part.subtitle_streams().find(|s| s.selected).cloned();
     for s in part.subtitle_streams().filter(|s| s.is_external()) {
         let Some(id) = s.id else { continue };
-        let files: Vec<(String, i64)> = sidecar_files(parts_of(&c.item, c.media_index), s)
-            .into_iter()
-            .filter_map(|(key, ms)| Some((server.url(&key).ok()?.to_string(), ms)))
-            .collect();
+        let files = sidecar_files(server, parts_of(&c.item, c.media_index), s);
         if files.is_empty() {
             continue;
         }
