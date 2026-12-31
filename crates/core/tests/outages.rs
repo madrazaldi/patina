@@ -317,6 +317,13 @@ async fn mpv_outage_worker() {
 fn mpv_plays_a_film_in_parts_as_one() {
     let temp = tempfile::tempdir().unwrap();
     media(temp.path(), None, 12);
+    // Preview pictures of each file: one at its start, one ten seconds in.
+    let mut bif = b"\x89BIF\r\n\x1a\n".to_vec();
+    [0u32, 2, 10_000].iter().for_each(|v| bif.extend(v.to_le_bytes()));
+    bif.resize(64, 0);
+    [0u32, 88, 1, 93, u32::MAX, 97].iter().for_each(|v| bif.extend(v.to_le_bytes()));
+    bif.extend(b"startlate");
+    std::fs::write(temp.path().join("media/index.bif"), bif).unwrap();
     let mock = Mock::start(temp.path(), "mock", &["--part-ms", "12000"]);
     worker(temp.path(), "mpv_parts_worker", &[("PATINA_TEST_SERVER", &mock.url)]);
 }
@@ -338,6 +345,8 @@ async fn mpv_parts_worker() {
     };
     player::play(app.clone(), PlayRequest { item, resume: false, ..Default::default() });
     through("the streamed film").await;
+    let previews = patina_core::bif::current(&app).await.expect("preview pictures");
+    assert_eq!([11_000, 14_000, 23_000].map(|ms| previews.at(ms)), [(1, &b"late"[..]), (2, &b"start"[..]), (3, &b"late"[..])]);
     player::control(&app, Control::Stop);
     until("the player to close", Duration::from_secs(10), || app.now_playing().is_none()).await;
     patina_core::report::flush(&app, Duration::from_secs(5)).await;

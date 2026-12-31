@@ -244,6 +244,37 @@ fn mpv_playback_smoke() {
     );
 }
 
+/// Part two of a film has no subtitles: nothing is shown in it, and part three's are on time.
+#[test]
+#[ignore = "requires mpv and ffmpeg on PATH"]
+fn mpv_subtitles_skip_a_part_without_any() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |name: &str| temp.path().join(name).display().to_string();
+    let video = path("video.mkv");
+    assert!(
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=4:size=160x90:rate=10", &video])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for name in ["one", "three"] {
+        std::fs::write(path(name), format!("1\n00:00:00,500 --> 00:00:03,500\nfrom {name}\n")).unwrap();
+    }
+    let joined = |files: [String; 3]| patina_mpv::joined(&files.map(|f| (f, Some(4.0))));
+    let film = joined([video.clone(), video.clone(), video]);
+    let subtitles = joined([path("one"), patina_mpv::NO_SUBTITLES.into(), path("three")]);
+    for (start, shown) in [(1, "[from one]"), (6, "[]"), (10, "[from three]")] {
+        let out = Command::new("mpv")
+            .args(["--no-config", "--vo=null", "--ao=null", "--frames=5", "--sid=1", "--term-status-msg=[${sub-text}]"])
+            .args([format!("--start={start}"), format!("--sub-file={subtitles}"), film.clone()])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success() && text.contains(shown), "at {start}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn mpv_worker() {
     let Ok(file) = std::env::var("PATINA_TEST_MPV_FILE") else {

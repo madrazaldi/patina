@@ -216,17 +216,13 @@ fn sidecar_tracks(d: &crate::downloads::Download) -> Vec<SidecarTrack> {
     let mut used = std::collections::HashSet::new();
     for (i, s) in d.subtitles.iter().enumerate().filter(|(_, s)| s.part == 0) {
         used.insert(i);
-        let mut files = vec![(s.file.clone(), length(0))];
+        let mut files = vec![(Some(s.file.clone()), length(0))];
         for part in 1..parts {
             let twin = d.subtitles.iter().enumerate().find(|(j, t)| t.part == part && t.label == s.label && t.language == s.language && !used.contains(j));
-            let Some((j, twin)) = twin else { break };
-            used.insert(j);
-            files.push((twin.file.clone(), length(part)));
+            used.extend(twin.map(|(j, _)| j));
+            files.push((twin.map(|(_, t)| t.file.clone()), length(part)));
         }
-        if files.len() < parts {
-            files.truncate(1);
-        }
-        out.push((s.label.clone(), s.language.clone(), s.selected, files));
+        out.push((s.label.clone(), s.language.clone(), s.selected, fill_gaps(files)));
     }
     out
 }
@@ -253,5 +249,17 @@ mod tests {
         let hint: Value = serde_json::from_str(&with_sidecars("{}", &d)).unwrap();
         assert_eq!(hint["externalSubtitles"][0]["url"], "1.en.srt");
         assert_eq!(hint["externalSubtitles"][0]["files"], json!(["1.en.srt", "2.en.srt"]));
+    }
+
+    #[test]
+    fn a_part_without_subtitles_keeps_those_after_it() {
+        let sub = |file: &str, part: usize| Sidecar { file: file.into(), label: "English".into(), part, ..Default::default() };
+        let part = |ms: i64| Part { duration_ms: ms, ..Default::default() };
+        let mut d =
+            Download { parts: vec![part(6000), part(5000), part(4000)], subtitles: vec![sub("1.srt", 0), sub("3.srt", 2)], ..Default::default() };
+        let files = |d: &Download| sidecar_tracks(d).remove(0).3;
+        assert_eq!(files(&d), [("1.srt".to_string(), 6000), (patina_mpv::NO_SUBTITLES.to_string(), 5000), ("3.srt".to_string(), 4000)]);
+        d.parts[1].duration_ms = 0;
+        assert_eq!(files(&d), [("1.srt".to_string(), 0)], "nothing says where the third part starts");
     }
 }
