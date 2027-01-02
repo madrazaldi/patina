@@ -32,7 +32,7 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
     Tracker::observe(&mpv).await;
     controls::apply_saved(&app, &mpv).await;
     let mut tracker = Tracker::new(ConnectionInfo::offline());
-    for download in &files {
+    for (i, download) in files.iter().enumerate() {
         let files: Vec<(String, i64)> = download.files().into_iter().map(|(f, ms)| (f.to_string(), ms)).collect();
         let first = files.first().map(|(f, _)| f.clone()).ok_or_else(|| anyhow!("Downloaded file is missing"))?;
         let path = if crate::platform::embedded() { first } else { joined(&files) };
@@ -46,6 +46,10 @@ pub(super) async fn run_files(app: AppState, files: Vec<crate::downloads::Downlo
             opts.push((ENGINE_HINT, with_sidecars(&hint, download)));
         }
         mpv.loadfile(&path, "append", &opts).await?;
+        if !crate::platform::embedded() {
+            // Only cosmetic, and mpv before 0.42 cannot do it.
+            let _ = mpv.set_playlist_title(i, &download.item.full_title()).await;
+        }
     }
     mpv.set_property("playlist-pos", 0).await?;
 

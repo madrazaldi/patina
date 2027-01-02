@@ -306,6 +306,13 @@ impl Mpv {
         self.command(vec![json!("loadfile"), json!(url), json!("insert-at"), json!(index), json!(opts)]).await
     }
 
+    /// Name playlist entry `index` in mpv's playlist menu, which otherwise shows the address of
+    /// files not opened yet (`force-media-title` only counts once a file opens). Needs mpv 0.42+;
+    /// older ones refuse it and keep showing the address.
+    pub async fn set_playlist_title(&self, index: usize, title: &str) -> Result<()> {
+        self.set_property(&format!("playlist/{index}/title"), title).await
+    }
+
     /// Move playlist entry `from` so it sits before entry `to` (`to` may be the playlist length).
     pub async fn playlist_move(&self, from: usize, to: usize) -> Result<()> {
         self.command(vec![json!("playlist-move"), json!(from), json!(to)]).await.map(|_| ())
