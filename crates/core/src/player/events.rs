@@ -36,6 +36,11 @@ impl Player {
             Some(i) if i < self.entries.len() => self.mpv.loadfile_at(&loaded.url, i, &opts).await?,
             _ => self.mpv.loadfile(&loaded.url, "append", &opts).await?,
         };
+        if !crate::platform::embedded() {
+            let at = index.unwrap_or(usize::MAX).min(self.entries.len());
+            // Only cosmetic, and mpv before 0.42 cannot do it.
+            let _ = self.mpv.set_playlist_title(at, &item.full_title()).await;
+        }
         let entry = Entry { uid: uid(&self.app), item, media_index, transcode_sessions: loaded.transcode_sessions };
         let uid = entry.uid;
         match index {
